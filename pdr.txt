@@ -1,0 +1,194 @@
+PDR — Persona Office Todo (Web/PWA MVP)
+1) Goal
+Build a local-first web app that fixes “I forget what matters until a meeting” by enforcing:
+Single Inbox capture
+Fast triage into a small set of personas
+A retro “office” visualization that mirrors what’s happening (no fake progress)
+Success means you consistently know:
+What you’re working on today
+Which persona owns what
+Which categories/tags dominate your attention
+2) Target user
+Single user (you). Power-user tolerance for basic UI. Primary devices: laptop + phone browser.
+3) Core concepts
+Task: one actionable item.
+Persona: your “role” doing the work (e.g., PM, Husband, Learner, Self).
+Tag: free-form category label you define (e.g., Project X, Home, German B1).
+4) MVP scope
+4.1 Must-have features
+Capture
+Add task to Inbox with one input (title).
+Optional note field.
+Triage
+For each Inbox task, assign:
+Persona (required)
+Tags (0..n, free text)
+Optional due date
+One-tap “Send to Today” (pin).
+Plan/Execute (lists)
+Today view: shows
+Pinned “Top 3”
+Remaining tasks by persona
+All tasks view with filters:
+by persona
+by tag (autocomplete)
+by status
+Statuses
+Inbox → Queued → Working → Done
+“Working” limited to 1 per persona (soft limit: warn, don’t block).
+Office visualization (retro top-down)
+Room with desks = personas.
+Visual elements:
+Inbox tray with count
+Done shelf with count
+Desk label + queue pile count
+Speech bubble for current working task
+Animations triggered by task events:
+Assign persona: persona walks to inbox tray, “picks up card”, returns
+Start working: persona sits/typing loop + bubble
+Done: walks to done shelf, drops card + subtle “ding”
+Ambient idle wandering only when no Working task.
+Local-first persistence
+IndexedDB storage (via Dexie or similar).
+Export/Import JSON (manual backup).
+4.2 Nice-to-have (only if cheap)
+Search by text.
+Basic “Completed today” count.
+4.3 Explicit non-goals (v1)
+Sync/accounts, integrations, reminders, recurring, subtasks, AI, collaboration, advanced prioritization.
+5) UX requirements
+Screens
+Dashboard (default)
+Left: Today list (Top 3 + by persona)
+Right: Office visualization
+Inbox/Triage
+Inbox list
+Triage drawer/modal per item
+All tasks
+Table/list + filters
+Interaction rules
+Task edits happen in lists, not in the office.
+Office is always consistent with the underlying task state.
+Tag entry is frictionless: type + enter, reuse existing tags.
+6) Data model (minimal)
+Task
+id (uuid)
+title (string)
+note (string, optional)
+status (inbox|queued|working|done)
+personaId (nullable in inbox, required otherwise)
+tags (string[])
+dueAt (ISO date, optional)
+pinnedToday (boolean)
+createdAt, updatedAt
+Persona
+id
+name
+icon (optional, for UI)
+wipLimit (default 1)
+isDefault (boolean, default false)
+createdAt, updatedAt
+Settings
+defaultPersonaId (uuid, references Persona.id)
+createdAt, updatedAt
+EventLog (drives animations, ephemeral/in-memory)
+id
+type (TASK_CREATED|TASK_TRIAGED|TASK_STARTED|TASK_DONE)
+taskId
+fromPersonaId (optional)
+toPersonaId (optional)
+timestamp
+7) Visual design direction
+16-bit pixel-art top-down room (SNES/GBA vibe).
+Flat colors, readable silhouettes, minimal particles.
+Office “HUD” panel for counts (Inbox/Done).
+8) Tech choices (proposed)
+Next.js (App Router)
+PixiJS for office canvas
+Dexie.js (IndexedDB)
+Tailwind for UI
+Deployed on Vercel (later)
+9) Acceptance criteria (MVP is done when…)
+You can capture tasks into Inbox in < 3 seconds each.
+You can triage 20 inbox items in < 5 minutes.
+Today view clearly shows Top 3 + per-persona queues.
+Office reacts correctly to: triage, start working, done.
+Refreshing the page keeps everything intact (local persistence).
+Export/Import works.
+10) Risks / watch-outs
+Pixel-art scope creep (avoid custom art packs initially—use placeholders).
+Office animation desync (event log must be the single animation driver).
+iOS PWA storage quirks (export/import mitigates).
+
+11) Implementation defaults & clarifications
+11.1 Persona Management
+Creation: first-launch setup creates 4 default personas (editable). Also allow "+ Persona" in Settings (not during triage in MVP).
+Edit: yes (name + icon).
+Delete: yes, but only if no tasks assigned. Otherwise block and offer "Reassign tasks" (simple dropdown).
+Default persona: yes. One persona is marked default; triage can use it as preselect.
+Must have at least one: yes (enforced by setup).
+Rationale: on-the-fly persona creation during triage is a trap for chaos.
+
+11.2 Office Visualization
+Layout: fixed 2x2 corner desks for up to 4 personas (MVP). If you add more later, use paging or a second room.
+Max personas (MVP): 4.
+Canvas size: responsive, but render at a fixed internal resolution for crisp pixel look:
+  Internal: 960×540 (16:9) scaled via CSS with image-rendering: pixelated.
+Idle wandering: triggers when persona has no Working task and at least 30s since last event; wander every 20–40s with a short path (desk → coffee → desk).
+
+11.3 Task Management & Status Transitions
+Backward moves: allowed for Working → Queued (stop). Not allowed for Done → Working in MVP (keep it simple; instead "Duplicate task" later).
+Top 3 pinned: manual only (pin/unpin). No auto logic.
+Overdue: if dueAt < today and not done → small red "Overdue" badge + desk/inbox pulse in office (subtle).
+Delete tasks: yes, but only from Inbox or Done (to avoid accidental loss mid-work). Otherwise "Archive" later.
+
+11.4 Working Limit & Warnings
+Soft limit: 1 Working task per persona.
+When warning appears: on attempt to start a second Working task for that persona.
+UI: small toast: "PM already working on X. Stop it first?" with buttons:
+  Stop current (sets current Working → Queued, new becomes Working)
+  Cancel
+
+11.5 Tags
+Free-form only in MVP (type + enter).
+Rename/delete tags: not in MVP.
+Tag management view: none in MVP.
+Behavior: tags exist implicitly if referenced by tasks. Autocomplete from existing tags.
+
+11.6 EventLog & Animations
+EventLog persistence: ephemeral in MVP (in-memory), because it's for animation only.
+Animations timing:
+  Walk desk ↔ inbox: 800–1200ms (distance-based)
+  Pick/drop: 250ms
+  Bubble display: 2.5s
+Skippable: yes. Any new event interrupts current animation and snaps to the latest state (no queueing beyond 1).
+
+11.7 PWA & Mobile
+Installable PWA: yes (app icon + manifest). No push notifications in MVP.
+Mobile layout: office visualization collapsed by default (toggle "Show office"). Lists first.
+
+11.8 Export/Import
+Export includes: tasks, personas, settings (default persona, createdAt).
+Export excludes: EventLog.
+Versioned JSON (so you can migrate later).
+Example structure:
+{
+  "version": 1,
+  "exportedAt": "2026-01-14T12:00:00.000Z",
+  "personas": [ ... ],
+  "tasks": [ ... ],
+  "settings": { "defaultPersonaId": "..." }
+}
+
+11.9 Search (nice-to-have)
+If implemented: only in All Tasks (one search bar that also filters by tag/persona).
+
+11.10 Initial State
+First launch shows a 30-second setup:
+  confirms/edits 4 default personas (name + icon)
+  sets default persona
+Then lands on Dashboard with empty Inbox + a big "Add task" input.
+
+11.11 Technical Details
+Supported browsers: latest Chrome/Edge/Firefox + Safari (current stable). No IE, no old Safari guarantees.
+Sprites: placeholders first (simple rectangles/icons). Optional later: pull a consistent free pixel set (we'll choose once MVP works).

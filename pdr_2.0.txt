@@ -1,0 +1,536 @@
+PDR 2.0 — Persona Office Todo (Next Phase)
+==============================================
+
+1) CURRENT STATE (What We Have)
+--------------------------------
+✅ Retro 2D pixel-art office visualization using PixiJS
+   - 960×540 fixed internal resolution with pixel-perfect scaling
+   - 2×2 desk layout for up to 4 personas
+   - Static persona characters at desks with labels
+   - Floor tiles with detail (split lines, chips, specks)
+   - Background elements (windows, clock, wall panels with handles)
+   - Decorative plants and floor scatter items
+   - Wall trim and ambient details
+
+✅ HUD & Navigation Shell
+   - Top bar: "AGENT OFFICE" title + settings/add buttons
+   - Clock display (0:00)
+   - Inbox panel (static "No results yet")
+   - Action buttons: ADD TASK, TRIAGE INBOX, TODAY VIEW, ALL TASKS
+   - Retro button styling (brown/beige with borders)
+
+❌ MISSING (Core Functionality)
+   - No data persistence (IndexedDB)
+   - No task creation or management
+   - No triage workflow
+   - No persona setup/editing
+   - No animations or state transitions
+   - Buttons are non-functional
+   - Office doesn't react to any data
+
+
+2) GOAL FOR NEXT PHASE
+-----------------------
+Make the retro office come alive:
+- Connect the visualization to real task data
+- Build interactive UI flows (modals, forms, lists)
+- Implement core task management features
+- Add animations that mirror user actions
+- Complete the persona setup flow
+
+Success = You can capture tasks, triage them, see personas work on them in the office, 
+and complete tasks—all while maintaining the retro game aesthetic.
+
+
+3) PHASE 1: DATA FOUNDATION (Week 1)
+-------------------------------------
+
+3.1) Setup IndexedDB with Dexie.js
+   - Install Dexie: `npm install dexie`
+   - Create `/lib/db.ts` with schema:
+     * Task table (id, title, note, status, personaId, tags, dueAt, pinnedToday, createdAt, updatedAt)
+     * Persona table (id, name, icon, wipLimit, isDefault, createdAt, updatedAt)
+     * Settings table (id, defaultPersonaId, createdAt, updatedAt)
+   - Create `/lib/types.ts` for TypeScript interfaces
+   - Add CRUD helpers for each entity
+
+3.2) First-Launch Setup Flow
+   - Detect if DB is empty on page load
+   - Show fullscreen "WELCOME TO AGENT OFFICE" modal
+   - Step 1: "Create Your Team" — 4 persona cards (name + icon emoji)
+     * Default personas: 🏢 PM, 💼 Professional, 🏠 Personal, 📚 Learner
+     * Each card: editable name field + icon picker (emoji grid)
+     * "Next" button
+   - Step 2: "Pick Your Default Persona"
+     * Show 4 persona cards, click to select default (highlighted)
+     * "Start" button → creates personas in DB + closes modal
+   - After setup: show empty office with 4 desks + persona labels
+
+3.3) Settings Modal (⚙️ button)
+   - Modal overlay with tabs: "Personas" | "General" | "Export/Import"
+   - Personas tab:
+     * List of existing personas (name, icon, "Edit" | "Delete")
+     * Edit: inline name/icon change, save to DB
+     * Delete: check if persona has tasks → if yes, show "Reassign tasks to:" dropdown → delete
+     * "+ Add Persona" button (up to 4 in MVP)
+   - General tab:
+     * Default persona dropdown
+     * App version info
+   - Export/Import tab:
+     * "Export All Data" button → downloads JSON file
+     * "Import Data" file picker → validates + merges/replaces data
+
+3.4) Persistence Hooks
+   - Create `/hooks/usePersonas.ts` → returns personas array + loading state
+   - Create `/hooks/useTasks.ts` → returns tasks array + CRUD functions
+   - Create `/hooks/useSettings.ts` → returns settings + update function
+   - Wire up RetroOffice to read persona names/icons from DB and display them
+
+
+4) PHASE 2: TASK CAPTURE & INBOX (Week 1-2)
+--------------------------------------------
+
+4.1) Add Task Modal (+ button in header)
+   - Modal overlay: "Add Task"
+   - Form:
+     * Title input (large, autofocus, placeholder: "What needs doing?")
+     * Note textarea (optional, placeholder: "Any details...")
+     * "Add to Inbox" button (primary) + "Cancel" (secondary)
+   - On submit:
+     * Create task with status="inbox", personaId=null
+     * Close modal
+     * Show toast: "Task added to inbox"
+     * Update inbox count in office HUD
+
+4.2) Inbox Panel (right side of screen)
+   - Replace static "No results yet" with live inbox list
+   - Each inbox item:
+     * Title (bold)
+     * Note (truncated, gray, small)
+     * "Triage" button
+   - Show count: "Inbox (5)" at top
+   - If empty: show "No tasks in inbox. Click + to add one."
+
+4.3) Quick Add Input (below action buttons)
+   - Single-line input: "Quick add task..." + Enter key
+   - On Enter → creates task with title only, adds to inbox
+   - Clear input after submit
+   - Show subtle animation: new card "flies" to inbox tray in office
+
+
+5) PHASE 3: TRIAGE WORKFLOW (Week 2)
+-------------------------------------
+
+5.1) Triage Modal (click "Triage" on inbox item)
+   - Modal: "Triage: [task title]"
+   - Form:
+     * Persona selector (4 cards, click to select, highlight selected)
+     * Tags input (freeform, type + Enter, show chips below)
+       - Autocomplete from existing tags (dropdown)
+     * Due date picker (optional, calendar or date input)
+     * "Pin to Today" checkbox
+     * Actions:
+       - "Save & Triage" button → sets personaId, tags, dueAt, pinnedToday, status="queued"
+       - "Cancel" → close modal, keep task in inbox
+   - On save:
+     * Update task in DB
+     * Remove from inbox panel
+     * Show animation: persona walks to inbox, picks up card, returns to desk
+     * Update desk queue count in office
+
+5.2) Triage Inbox Button (action button)
+   - Opens modal: "Triage Inbox"
+   - Shows list of all inbox tasks (same as inbox panel but in modal)
+   - Click any task → opens triage modal for that task
+   - Batch triage: "Triage Next" button advances to next inbox task automatically
+
+5.3) Update Office Visualization
+   - Show desk queue counts as small number badge near desk
+   - Persona state: idle (standing) vs. working (sitting, typing animation)
+   - Update inbox tray to show live count
+
+
+6) PHASE 4: TODAY VIEW & TASK EXECUTION (Week 3)
+-------------------------------------------------
+
+6.1) Today View Modal (action button)
+   - Modal: "Today"
+   - Section 1: "Top 3" (pinned tasks)
+     * List 3 tasks with pin icon
+     * Each task: checkbox (mark done) + title + persona avatar + unpin button
+     * If < 3 pinned: show "Pin more tasks from All Tasks"
+   - Section 2: "By Persona"
+     * For each persona: collapsible section
+     * Header: persona name/icon + count of queued tasks
+     * List: queued tasks for that persona
+     * Each task: title + "Start Working" button + tag chips + due date (if set)
+   - On "Start Working":
+     * Check WIP limit (max 1 working task per persona)
+     * If already working on task → show toast: "Already working on X. Stop it first?" with "Stop & Start" / "Cancel"
+     * If OK → update task status="working"
+     * Show animation: persona sits down, speech bubble appears with task title
+     * Update office visualization
+
+6.2) Task Completion
+   - In Today view, working task shows:
+     * Title (bold)
+     * Speech bubble icon
+     * "Mark Done" button + "Stop" button
+   - On "Mark Done":
+     * Update task status="done"
+     * Show animation: persona stands, walks to done shelf, drops card, "ding" sound (optional)
+     * Update done count in office HUD
+     * Remove task from today view
+
+6.3) Update Office Visualization
+   - Working task: show speech bubble above persona with truncated task title
+   - Speech bubble style: white rounded rect, black text, small tail pointing to persona
+   - Done shelf: show count badge
+   - Personas without working task: idle animation (subtle sway or occasional walk to coffee area)
+
+
+7) PHASE 5: ALL TASKS & FILTERS (Week 3-4)
+-------------------------------------------
+
+7.1) All Tasks Modal (action button)
+   - Modal: "All Tasks"
+   - Top bar: search input + filter dropdowns
+     * Search: "Filter by title..."
+     * Persona filter: dropdown with all personas + "All"
+     * Tag filter: dropdown with all used tags + "All"
+     * Status filter: Inbox | Queued | Working | Done | All
+   - Task list: grouped by status (collapsible sections)
+     * Each task:
+       - Title
+       - Persona avatar
+       - Tag chips
+       - Due date (if set) + overdue badge (if past due)
+       - Action buttons based on status:
+         * Inbox: "Triage"
+         * Queued: "Start Working" + "Edit" + "Delete"
+         * Working: "Mark Done" + "Stop"
+         * Done: "Delete"
+   - Edit task modal:
+     * Edit title, note, tags, due date, pin status
+     * Can't change persona or status (use other actions for that)
+
+7.2) Task Actions
+   - Delete task: confirm dialog → "Delete task? This can't be undone." → Yes/No
+   - Stop working: sets status="queued", clears working state
+   - Pin/unpin: toggle pinnedToday flag
+
+7.3) Overdue Handling
+   - Tasks with dueAt < today and status != done:
+     * Show red "Overdue" badge
+     * In office: desk pulses red glow (subtle)
+     * Inbox tray pulses if overdue inbox tasks exist
+
+
+8) PHASE 6: ANIMATIONS & POLISH (Week 4)
+-----------------------------------------
+
+8.1) Animation System
+   - Create `/lib/animations.ts` with event queue
+   - Event types: TASK_TRIAGED, TASK_STARTED, TASK_DONE
+   - Each event triggers animation sequence:
+     * TASK_TRIAGED: persona walks from desk → inbox tray → picks up card → returns to desk (800-1200ms)
+     * TASK_STARTED: persona sits at desk + speech bubble fades in (250ms)
+     * TASK_DONE: persona walks from desk → done shelf → drops card + bubble fades out (800ms)
+   - Animations are skippable: new event interrupts current animation, snaps to latest state
+   - Use PIXI.Ticker for smooth 60fps animations
+
+8.2) Idle Animations
+   - When persona has no working task + 30s since last event:
+     * Random chance every 20-40s: persona walks to coffee area (center of room) → pauses → returns to desk
+     * Subtle sway animation when standing
+   - Coffee area: add small coffee machine sprite in center of room
+
+8.3) Audio (Optional, Low Priority)
+   - Add subtle "ding" sound effect for task completion (optional, off by default)
+   - Settings toggle: "Sound effects: On/Off"
+
+8.4) Visual Polish
+   - Smooth camera zoom when opening modals (office scales down slightly)
+   - Particle effects: small sparkle when task is done
+   - Desk queue count: animate when count changes (scale up/down)
+   - Speech bubbles: typewriter effect for text (optional)
+
+
+9) PHASE 7: EXPORT/IMPORT & PWA (Week 4)
+-----------------------------------------
+
+9.1) Export Functionality
+   - In Settings → Export/Import tab
+   - "Export All Data" button:
+     * Reads all tasks, personas, settings from DB
+     * Generates JSON:
+       {
+         "version": 1,
+         "exportedAt": "2026-01-14T12:00:00.000Z",
+         "personas": [...],
+         "tasks": [...],
+         "settings": {...}
+       }
+     * Downloads as `taskly-backup-YYYY-MM-DD.json`
+
+9.2) Import Functionality
+   - "Import Data" file picker:
+     * Validates JSON structure and version
+     * Shows preview: "X tasks, Y personas"
+     * Options: "Merge" (add to existing) or "Replace" (clear DB first)
+     * "Import" button → writes to DB
+     * Show toast: "Import successful. Reload to see changes."
+     * Auto-reload page
+
+9.3) PWA Setup
+   - Ensure manifest.json is correct (already exists)
+   - Add service worker for offline support (optional in MVP, can be later)
+   - Test installation on mobile (iOS Safari + Android Chrome)
+   - Add "Install App" prompt in settings (if not installed)
+
+
+10) UI/UX DESIGN PRINCIPLES (Throughout All Phases)
+----------------------------------------------------
+
+10.1) Modal System
+   - All modals: fullscreen overlay with 80% opacity dark background
+   - Modal content: centered card with retro border (brown, 4px, pixel-style corners)
+   - Modal header: title (uppercase, monospace) + close button (X)
+   - Modal actions: buttons at bottom right (primary = brown, secondary = gray outline)
+   - Animations: modal slides up from bottom (200ms ease-out)
+
+10.2) Button Styles (Retro Theme)
+   - Primary: brown background (#6b5b4f), cream text, 2px dark brown border, slight 3D effect
+   - Secondary: transparent, cream border, cream text
+   - Hover: slight scale up (1.05) + lighter background
+   - Active: scale down (0.98)
+   - Disabled: gray, opacity 0.5
+
+10.3) Form Inputs (Retro Theme)
+   - Text input: cream background, dark brown border, monospace font
+   - Focus: border color changes to lighter brown, subtle glow
+   - Placeholder: gray, italic
+   - Tags: small chips (brown background, cream text, "×" to remove)
+
+10.4) Task List Items
+   - Each item: horizontal card with left border color = persona color
+   - Hover: slight background color change
+   - Checkbox: custom pixel-art style (square with thick border)
+   - Avatar: 24×24 circle with persona icon/emoji
+
+10.5) Responsive Design
+   - Desktop (> 1024px): office on left/center, panels on right
+   - Tablet (768-1024px): office top, panels below
+   - Mobile (< 768px):
+     * Hide office by default
+     * "Show Office" toggle button at top
+     * Office slides down when toggled
+     * Focus on list views
+     * Modals = fullscreen
+
+10.6) Color Palette (Expanded)
+   - Background: #2b2b2b (dark gray)
+   - Office floor: #c7bea8 (beige)
+   - Walls: #4a3d32 (brown)
+   - Desk: #6a5246 (medium brown)
+   - Accent: #d4a574 (light brown/tan)
+   - Text: #f5f0e6 (cream)
+   - Persona colors (for avatars/desk borders):
+     * PM: #3b6aa3 (blue)
+     * Professional: #2d5d3a (green)
+     * Personal: #8b4e8c (purple)
+     * Learner: #c95a3f (orange)
+
+10.7) Typography
+   - Headings: uppercase, monospace, bold, tracking-wide
+   - Body: system sans-serif (readable on all platforms)
+   - Office labels: monospace, 12-14px
+   - Buttons: uppercase, bold, 14-16px
+
+10.8) Loading States
+   - While DB loads: show centered spinner (pixel-art style) + "Loading..."
+   - Skeleton screens for lists (gray placeholder boxes)
+   - Optimistic UI: update UI immediately, sync to DB in background
+
+
+11) TECHNICAL IMPLEMENTATION NOTES
+-----------------------------------
+
+11.1) File Structure
+   /app
+     /page.tsx (main entry, shows Setup or Dashboard based on DB state)
+     /layout.tsx (root layout, global styles)
+     /globals.css (Tailwind + custom retro styles)
+   /components
+     /RetroOffice.tsx (PixiJS visualization, already exists)
+     /Setup.tsx (first-launch setup flow)
+     /Dashboard.tsx (main view with office + panels)
+     /modals
+       /AddTaskModal.tsx
+       /TriageModal.tsx
+       /TodayModal.tsx
+       /AllTasksModal.tsx
+       /SettingsModal.tsx
+     /lists
+       /TaskListItem.tsx
+       /PersonaCard.tsx
+       /TagChip.tsx
+   /lib
+     /db.ts (Dexie setup + CRUD)
+     /types.ts (TypeScript interfaces)
+     /animations.ts (animation event queue + PixiJS helpers)
+     /utils.ts (date formatting, etc.)
+   /hooks
+     /usePersonas.ts
+     /useTasks.ts
+     /useSettings.ts
+     /useAnimations.ts
+
+11.2) State Management
+   - Use React hooks + Dexie's live queries (`useLiveQuery`)
+   - No external state library needed (keep it simple)
+   - Local state for modals (open/close)
+   - Global state only for DB data (personas, tasks, settings)
+
+11.3) PixiJS Integration
+   - RetroOffice receives props: personas, tasks, inboxCount, doneCount
+   - On prop change: update office visualization (desk labels, counts, speech bubbles)
+   - Animation queue: separate from React state, managed by animations.ts
+   - Use PIXI.Ticker for smooth animations (not React state updates)
+
+11.4) Performance
+   - Limit task list rendering: virtualize if > 100 tasks (use `react-window` if needed)
+   - Debounce search input (300ms)
+   - Memoize expensive computations (useCallback, useMemo)
+   - PixiJS: reuse textures, don't recreate on every render
+
+11.5) Testing Strategy (Later)
+   - Manual testing for MVP (no automated tests yet)
+   - Test scenarios:
+     * First launch → setup flow → create task → triage → start working → mark done
+     * Export data → clear DB → import data → verify everything restored
+     * Overdue task → check badge + office pulse
+     * WIP limit warning → try to start 2 tasks for same persona
+     * Delete persona with tasks → reassign flow
+
+
+12) ACCEPTANCE CRITERIA (PDR 2.0 Complete)
+-------------------------------------------
+✅ First launch shows setup flow, creates 4 personas
+✅ Can add tasks to inbox in < 3 seconds (+ button or quick add)
+✅ Can triage 20 inbox tasks in < 5 minutes (triage modal)
+✅ Today view shows pinned tasks + per-persona queues
+✅ Can start working on task → persona shows speech bubble in office
+✅ Can mark task done → persona walks to done shelf, animation plays
+✅ Office reacts correctly to all task state changes
+✅ Overdue tasks show badge + office pulse
+✅ WIP limit warning works (1 task per persona)
+✅ All Tasks view shows filters (persona, tag, status, search)
+✅ Export/Import works (full data backup/restore)
+✅ PWA installs on mobile
+✅ App works offline (after first load)
+✅ Refreshing page keeps all data (IndexedDB persistence)
+✅ Settings allows editing personas, setting default
+
+
+13) TIMELINE (Estimated)
+-------------------------
+- Week 1 (Phase 1-2): Data foundation + task capture
+- Week 2 (Phase 3): Triage workflow
+- Week 3 (Phase 4-5): Today view + All Tasks
+- Week 4 (Phase 6-7): Animations + export/import + PWA
+
+Total: ~4 weeks for full MVP
+
+Quick wins (if time-constrained):
+- Skip idle animations (Phase 6.2)
+- Skip audio (Phase 6.3)
+- Skip PWA service worker (Phase 9.3, keep manifest only)
+- Simplify animations (instant state changes, no walks)
+
+
+14) RISKS & MITIGATIONS
+-----------------------
+
+Risk 1: Animation complexity slows development
+→ Mitigation: Implement instant state changes first, add animations as polish layer
+
+Risk 2: IndexedDB storage limits on mobile
+→ Mitigation: Export/Import allows manual backup; show warning if approaching limits
+
+Risk 3: PixiJS performance on low-end devices
+→ Mitigation: Add "Reduce motion" setting to disable animations; scale down resolution
+
+Risk 4: Modal overload (too many modals)
+→ Mitigation: Keep modals focused and fast; consider inline panels for frequent actions
+
+Risk 5: Scope creep (adding non-MVP features)
+→ Mitigation: Stick to PDR 2.0 phases; track "nice-to-have" ideas in separate backlog
+
+
+15) NEXT STEPS (IMMEDIATE)
+---------------------------
+
+Start with Phase 1:
+1. Install Dexie: `npm install dexie`
+2. Create `/lib/db.ts` and `/lib/types.ts`
+3. Build first-launch setup modal (`/components/Setup.tsx`)
+4. Test: launch app → setup flow → verify personas in DB → office shows 4 desks with names
+
+Then Phase 2:
+5. Build Add Task modal
+6. Wire up inbox panel to show live tasks
+7. Test: add task → see it in inbox → verify in DB
+
+Continue with Phases 3-7 in order.
+
+
+16) FUTURE ENHANCEMENTS (Post-MVP, Not in PDR 2.0)
+---------------------------------------------------
+- Drag-and-drop task reordering
+- Recurring tasks
+- Subtasks
+- Task notes with markdown support
+- Task history/audit log
+- Analytics: completed tasks per week, time spent per persona
+- Dark/light theme toggle
+- Custom persona colors
+- Multiple offices/rooms for > 4 personas
+- Keyboard shortcuts
+- Mobile app (React Native wrapper)
+- Cloud sync (optional, with account system)
+- Integrations (calendar, email, Slack)
+- AI-powered task suggestions
+- Gamification (XP, achievements)
+
+
+17) QUESTIONS TO RESOLVE DURING IMPLEMENTATION
+-----------------------------------------------
+Q1: Should triage modal auto-advance to next inbox task after saving?
+→ Yes for batch triage mode, no for single-task mode (add toggle)
+
+Q2: Can tasks be edited after triaging?
+→ Yes, from All Tasks view (edit title, note, tags, due date, pin status)
+
+Q3: Should done tasks be auto-archived after N days?
+→ Not in MVP (keep visible). Add "Archive" feature later.
+
+Q4: How to handle > 4 personas in the office?
+→ Not in MVP scope. If needed later: add paging or second room.
+
+Q5: Should personas have colors in addition to icons?
+→ Yes, assign default colors per persona (see 10.6), editable in settings (later)
+
+Q6: Can tasks be assigned to multiple personas?
+→ No, one persona per task (simplifies office visualization)
+
+Q7: Should the office show all tasks or just working tasks?
+→ Show working tasks (speech bubble) + queue count. Keep it simple.
+
+Q8: How to visualize overdue tasks in the office?
+→ Subtle red pulse around desk with overdue tasks. Not too aggressive.
+
+---
+
+END OF PDR 2.0
+
