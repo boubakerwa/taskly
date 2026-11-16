@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import * as PIXI from 'pixi.js';
 import type { Persona, Task } from '@/lib/types';
 import { isTaskOverdue } from '@/lib/timeUtils';
+import { subscribeEvent } from '@/lib/events';
+import { createAnimationQueue, sleep } from '@/lib/animationQueue';
 
 const W = 1200;
 const H = 650;
@@ -77,6 +79,15 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
     let isMounted = true;
     let resizeObserver: ResizeObserver | null = null;
     let updateCanvasSize: (() => void) | null = null;
+    let cleanups: Array<() => void> = [];
+    let shakePower = 0;
+    const animationQueue = createAnimationQueue();
+    let pendingDeliveries: Array<{ personaId: string; taskId: string }> = [];
+    let deliveryTaskEnqueued = false;
+    const debugEnabled =
+      typeof window !== 'undefined' && window.localStorage.getItem('taskly_debug') === '1';
+    const debugLines: string[] = [];
+    let debugText: PIXI.Text | null = null;
 
     const init = async () => {
       try {
@@ -177,7 +188,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
         }
         
         // Setup Start Workday (walk-in animation)
-        (window as any).startWorkday = () => {
+        const startWorkday = () => {
           if (!sceneRef.current) return;
           
           console.log('Starting workday - personas walking in!');
@@ -201,7 +212,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
         };
         
         // Setup meeting system
-        (window as any).startDailyMeeting = () => {
+        const startDailyMeeting = () => {
           if (!sceneRef.current || sceneRef.current.inMeeting) return;
           
           sceneRef.current.inMeeting = true;
@@ -247,7 +258,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
         };
         
         // Flash inbox when task added
-        (window as any).flashInbox = () => {
+        const flashInbox = () => {
           if (!sceneRef.current || !app || !app.stage) return;
           
           // Create a flash effect near inbox area
@@ -280,7 +291,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
         };
         
         // Celebration when task is marked done
-        (window as any).celebrateTaskDone = () => {
+        const celebrateTaskDone = () => {
           if (!sceneRef.current || !app || !app.stage) return;
           
           // Create celebration confetti!
@@ -372,7 +383,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
           });
         };
         
-        (window as any).endDailyMeeting = () => {
+        const endDailyMeeting = () => {
           if (!sceneRef.current || !sceneRef.current.inMeeting) return;
           
           sceneRef.current.meetingState = 'walking_back';
@@ -414,7 +425,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
         // Setup delivery queue system
         let deliveryBatchTimeout: NodeJS.Timeout | null = null;
         
-        (window as any).queuePostmanDelivery = (personaId: string, taskId: string) => {
+        const queuePostmanDelivery = (personaId: string, taskId: string) => {
           if (!sceneRef.current.postman) return;
           
           // Add to queue
@@ -481,6 +492,197 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
             deliveryBatchTimeout = null;
           }, 800);
         };
+
+        const pulseDesk = (personaId: string, color: number = 0x6faf5f) => {
+          const personaData = sceneRef.current.personaSprites.get(personaId);
+          if (!personaData || !app) return;
+          
+          const ring = new PIXI.Graphics();
+          ring.lineStyle(3, color, 0.9);
+          ring.drawRoundedRect(-26, -10, 64, 40, 6);
+          ring.x = personaData.deskX + 10;
+          ring.y = personaData.deskY + 20;
+          ring.alpha = 0.9;
+          app.stage.addChild(ring);
+          
+          let life = 0;
+          const pulse = () => {
+            life += 0.05;
+            ring.alpha = Math.max(0, 0.9 - life * 0.4);
+            ring.scale.set(1 + life * 0.3);
+            if (ring.alpha <= 0.05) {
+              try {
+                app.stage.removeChild(ring);
+                app.ticker.remove(pulse);
+              } catch {
+                // ignore
+              }
+            }
+          };
+          app.ticker.add(pulse);
+        };
+
+        const enqueueDeliveryRound = () => {
+          if (deliveryTaskEnqueued) return;
+          deliveryTaskEnqueued = true;
+          animationQueue.enqueue({
+            name: 'delivery_round',
+            priority: 'must',
+            coalesceKey: 'delivery_round',
+            run: async () => {
+              // Allow burst coalescing
+              await sleep(250);
+              const deliveries = pendingDeliveries;
+              pendingDeliveries = [];
+              deliveryTaskEnqueued = false;
+              if (deliveries.length === 0) return;
+              deliveries.forEach(d => queuePostmanDelivery(d.personaId, d.taskId));
+
+              // Wait for delivery queue to drain (bounded)
+              const startedAt = Date.now();
+              while (Date.now() - startedAt < 15000) {
+                const postman = sceneRef.current.postman;
+                if (!postman) break;
+                const deliveryDone =
+                  postman.deliveryQueue.length === 0 &&
+                  postman.currentDeliveryIndex === 0 &&
+                  postman.state !== 'delivering';
+                if (deliveryDone) break;
+                await sleep(150);
+              }
+            },
+          });
+        };
+
+        // Event bus subscriptions (routed through animation queue)
+        cleanups = [
+          subscribeEvent('WORKDAY_START', () => {
+            animationQueue.enqueue({
+              name: 'workday_start',
+              priority: 'must',
+              coalesceKey: 'workday_start',
+              run: async () => {
+                startWorkday();
+                await sleep(1200);
+              },
+            });
+          }),
+          subscribeEvent('DAILY_START', () => {
+            animationQueue.enqueue({
+              name: 'daily_start',
+              priority: 'must',
+              coalesceKey: 'daily_start',
+              run: async () => {
+                startDailyMeeting();
+                await sleep(1200);
+              },
+            });
+          }),
+          subscribeEvent('DAILY_END', () => {
+            animationQueue.enqueue({
+              name: 'daily_end',
+              priority: 'must',
+              coalesceKey: 'daily_end',
+              run: async () => {
+                endDailyMeeting();
+                await sleep(1200);
+              },
+            });
+          }),
+          subscribeEvent('INBOX_FLASH', () => {
+            animationQueue.enqueue({
+              name: 'inbox_flash',
+              priority: 'nice',
+              coalesceKey: 'inbox_flash',
+              run: async () => {
+                shakePower = Math.min(6, shakePower + 2);
+                flashInbox();
+                await sleep(300);
+              },
+            });
+          }),
+          subscribeEvent('TASK_DONE_CELEBRATE', () => {
+            animationQueue.enqueue({
+              name: 'task_done_celebrate',
+              priority: 'must',
+              coalesceKey: 'task_done_celebrate',
+              run: async () => {
+                shakePower = Math.min(10, shakePower + 4);
+                celebrateTaskDone();
+                await sleep(900);
+              },
+            });
+          }),
+          subscribeEvent('TASK_DELIVER', ({ personaId, taskId }) => {
+            pendingDeliveries.push({ personaId, taskId });
+            enqueueDeliveryRound();
+          }),
+          subscribeEvent('TASK_TRIAGED', ({ personaId, taskId }) => {
+            pendingDeliveries.push({ personaId, taskId });
+            enqueueDeliveryRound();
+          }),
+          subscribeEvent('TASK_STARTED', ({ personaId }) => {
+            animationQueue.enqueue({
+              name: 'task_started_pulse',
+              priority: 'nice',
+              coalesceKey: `pulse_start_${personaId}`,
+              run: async () => {
+                shakePower = Math.min(3, shakePower + 1);
+                pulseDesk(personaId, 0x6faf5f);
+                await sleep(250);
+              },
+            });
+          }),
+          subscribeEvent('TASK_DONE', ({ personaId }) => {
+            animationQueue.enqueue({
+              name: 'task_done_pulse',
+              priority: 'nice',
+              coalesceKey: `pulse_done_${personaId}`,
+              run: async () => {
+                shakePower = Math.min(5, shakePower + 2);
+                pulseDesk(personaId, 0xd4a574);
+                await sleep(300);
+              },
+            });
+          }),
+          subscribeEvent('TIMER_START', ({ personaId }) => {
+            animationQueue.enqueue({
+              name: 'timer_start_pulse',
+              priority: 'nice',
+              coalesceKey: `pulse_timer_${personaId}`,
+              run: async () => {
+                shakePower = Math.min(4, shakePower + 1);
+                pulseDesk(personaId, 0x6faf5f);
+                await sleep(250);
+              },
+            });
+          }),
+          subscribeEvent('TIMER_COMPLETE', ({ personaId }) => {
+            animationQueue.enqueue({
+              name: 'timer_complete_pulse',
+              priority: 'nice',
+              coalesceKey: `pulse_timer_done_${personaId}`,
+              run: async () => {
+                shakePower = Math.min(4, shakePower + 1.5);
+                pulseDesk(personaId, 0xd97a5f);
+                await sleep(300);
+              },
+            });
+          }),
+        ];
+
+        if (debugEnabled) {
+          const log = (line: string) => {
+            debugLines.unshift(`${new Date().toLocaleTimeString()} ${line}`);
+            debugLines.splice(8);
+          };
+          cleanups.push(subscribeEvent('TASK_CREATED', ({ taskId, status }) => log(`TASK_CREATED ${status} ${taskId.slice(0, 6)}`)));
+          cleanups.push(subscribeEvent('TASK_TRIAGED', ({ personaId, taskId }) => log(`TASK_TRIAGED ${personaId.slice(0, 4)} ${taskId.slice(0, 6)}`)));
+          cleanups.push(subscribeEvent('TASK_STARTED', ({ personaId, taskId }) => log(`TASK_STARTED ${personaId.slice(0, 4)} ${taskId.slice(0, 6)}`)));
+          cleanups.push(subscribeEvent('TASK_DONE', ({ personaId, taskId }) => log(`TASK_DONE ${personaId.slice(0, 4)} ${taskId.slice(0, 6)}`)));
+          cleanups.push(subscribeEvent('FOCUS_STARTED', ({ taskId }) => log(`FOCUS_STARTED ${taskId.slice(0, 6)}`)));
+          cleanups.push(subscribeEvent('FOCUS_ENDED', ({ taskId, reason }) => log(`FOCUS_ENDED ${reason} ${taskId.slice(0, 6)}`)));
+        }
         
         // Start animation loop
         let animTime = 0;
@@ -494,6 +696,22 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
             const minutes = String(now.getMinutes()).padStart(2, '0');
             const seconds = String(now.getSeconds()).padStart(2, '0');
             sceneRef.current.clockText.text = `${hours}:${minutes}:${seconds}`;
+          }
+          
+          // Screen shake easing
+          if (app.stage) {
+            const shakeX = (Math.random() - 0.5) * shakePower;
+            const shakeY = (Math.random() - 0.5) * shakePower;
+            app.stage.position.set(shakeX, shakeY);
+            shakePower = Math.max(0, shakePower - 0.15);
+          }
+          
+          // Debug overlay
+          if (debugText) {
+            debugText.text = [
+              `queue=${animationQueue.size()} running=${animationQueue.isRunning() ? '1' : '0'}`,
+              ...debugLines,
+            ].join('\n');
           }
           
           // Animate postman
@@ -596,8 +814,8 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
             
             if (isMoving) {
               // Walk to target
-              pet.currentX += diffX * 0.02; // Slow cat walk
-              pet.currentY += diffY * 0.02;
+              pet.currentX += diffX * 0.015; // Slower cat walk
+              pet.currentY += diffY * 0.015;
               pet.sprite.x = pet.currentX;
               pet.sprite.y = pet.currentY;
               
@@ -605,7 +823,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
               pet.sprite.scale.x = diffX > 0 ? 1.5 : -1.5;
               
               // Walking bob
-              const walkBob = Math.sin(animTime * 6) * 1;
+              const walkBob = Math.sin(animTime * 6) * 0.6;
               pet.sprite.y += walkBob;
             } else {
               // Wait a bit, then choose new target
@@ -613,9 +831,17 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
               
               if (pet.waitTime > 200) { // Wait ~4 seconds
                 pet.waitTime = 0;
-                // Pick random spot in office (adjusted for larger canvas)
-                pet.targetX = 120 + Math.random() * 960;
-                pet.targetY = 180 + Math.random() * 430;
+                // Pick cozy spots near rugs/center
+                const spots = [
+                  { x: 200, y: 240 },
+                  { x: 820, y: 240 },
+                  { x: 200, y: 480 },
+                  { x: 820, y: 480 },
+                  { x: W / 2, y: H / 2 + 40 },
+                ];
+                const spot = spots[Math.floor(Math.random() * spots.length)];
+                pet.targetX = spot.x + (Math.random() - 0.5) * 20;
+                pet.targetY = spot.y + (Math.random() - 0.5) * 20;
               }
               
               // Idle cat animation (tail swish)
@@ -625,27 +851,58 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
           
           // Animate all personas
           sceneRef.current.personaSprites.forEach((personaData, id) => {
-            const { sprite, baseY, animOffset, isWorking, bubble, targetX, targetY, currentX, currentY } = personaData;
+            const { sprite, baseY, animOffset, isWorking, bubble, targetX, targetY, currentX, currentY, taskSnippet, workLight, animations } = personaData;
             
             // Get persona's task stats
             const personaTasks = tasks.filter(t => t.personaId === id);
             const queuedCount = personaTasks.filter(t => t.status === 'queued').length;
+            const workingTask = personaTasks.find(t => t.status === 'working');
             const overdueTasks = personaTasks.filter(t => isTaskOverdue(t)).length;
+            
+            // Update badge text
+            personaData.queueText.text = `Queue: ${queuedCount}`;
+            if (workingTask) {
+              const snippet = workingTask.title.length > 14 ? workingTask.title.slice(0, 12) + '…' : workingTask.title;
+              taskSnippet.text = `▶ ${snippet}`;
+            } else {
+              taskSnippet.text = '';
+            }
+
+            if (workLight) {
+              if (workingTask) {
+                workLight.visible = true;
+                workLight.alpha = 0.12 + (Math.sin(animTime * 1.5 + animOffset) + 1) * 0.015;
+              } else {
+                workLight.visible = false;
+              }
+            }
             
             // Determine animation state
             let animState = 'idle';
             if (queuedCount === 0 && !isWorking) animState = 'bored';
             if (queuedCount >= 5) animState = 'stressed';
             if (overdueTasks > 0) animState = 'panic';
-            if (isWorking && queuedCount <= 2) animState = 'working';
+            if (workingTask) animState = queuedCount > 2 ? 'overwhelmed' : 'working';
             if (isWorking && queuedCount > 2) animState = 'overwhelmed';
             
             // Check if persona needs to move (meeting or going back)
             const diffX = targetX - currentX;
             const diffY = targetY - currentY;
             const isMoving = Math.abs(diffX) > 1 || Math.abs(diffY) > 1;
+
+            const setAnim = (name: PersonaAnimName) => {
+              if (!animations || !(sprite instanceof PIXI.AnimatedSprite)) return;
+              if (personaData.currentAnim === name) return;
+              const textures = animations[name];
+              if (!textures?.length) return;
+              personaData.currentAnim = name;
+              sprite.textures = textures;
+              sprite.animationSpeed = name === 'walk' ? 0.18 : name === 'type' ? 0.22 : 0.1;
+              sprite.play();
+            };
             
             if (isMoving) {
+              setAnim('walk');
               // Walk to target
               personaData.currentX += diffX * 0.04;
               personaData.currentY += diffY * 0.04;
@@ -669,6 +926,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
                 sceneRef.current.meetingState = 'in_meeting';
               }
             } else if (sceneRef.current.inMeeting && sceneRef.current.meetingState === 'in_meeting') {
+              setAnim('idle');
               // At meeting: gentle idle bob
               const sway = Math.sin(animTime * 0.5 + animOffset) * 1;
               sprite.y = targetY + sway;
@@ -678,6 +936,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
               // Different animations based on state
               switch(animState) {
                 case 'bored':
+                  setAnim('idle');
                   // Super slow sway, yawning
                   const boredSway = Math.sin(animTime * 0.3 + animOffset) * 2;
                   sprite.y = baseY + boredSway;
@@ -686,6 +945,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
                   break;
                   
                 case 'stressed':
+                  setAnim('idle');
                   // Faster nervous movements
                   const stressBob = Math.sin(animTime * 4 + animOffset) * 1.5;
                   const stressSway = Math.sin(animTime * 5 + animOffset) * 1;
@@ -696,6 +956,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
                   break;
                   
                 case 'panic':
+                  setAnim('walk');
                   // Rapid shaking!
                   sprite.x += Math.sin(animTime * 20) * 2;
                   sprite.y = baseY + Math.sin(animTime * 15) * 3;
@@ -704,6 +965,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
                   break;
                   
                 case 'working':
+                  setAnim('type');
                   // Focused working
                   const workBob = Math.sin(animTime * 3 + animOffset) * 1;
                   sprite.y = baseY + workBob;
@@ -713,6 +975,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
                   break;
                   
                 case 'overwhelmed':
+                  setAnim('type');
                   // Working but stressed
                   const overwhelmedBob = Math.sin(animTime * 5 + animOffset) * 2;
                   sprite.y = baseY + overwhelmedBob;
@@ -722,6 +985,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
                   break;
                   
                 default: // idle
+                  setAnim('idle');
                   // Normal gentle sway
                   const idleSway = Math.sin(animTime * 0.8 + animOffset) * 1.2;
                   sprite.y = baseY + idleSway;
@@ -736,6 +1000,21 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
         // Now start the ticker and render
         app.start();
         console.log('App started, rendering...');
+
+        if (debugEnabled && app.stage) {
+          debugText = new PIXI.Text({
+            text: '',
+            style: {
+              fontFamily: 'Courier New',
+              fontSize: 12,
+              fill: 0x00ff99,
+            },
+          });
+          debugText.x = 12;
+          debugText.y = 12;
+          debugText.zIndex = 1000;
+          app.stage.addChild(debugText);
+        }
       } catch (error) {
         console.error('Error initializing PixiJS:', error);
       }
@@ -771,6 +1050,15 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
           console.error('Container cleanup error:', e);
         }
       }
+      // Clean event subscriptions
+      cleanups.forEach(fn => {
+        try {
+          fn();
+        } catch (e) {
+          console.error('Error during event unsubscribe', e);
+        }
+      });
+      animationQueue.clear();
       appRef.current = null;
     };
   }, []);
@@ -784,10 +1072,10 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
 
   // Desk positions in canvas coordinates (W=1200, H=650)
   const deskPositions = [
-    { x: 180, y: 200 },  // Top left
-    { x: 820, y: 200 },  // Top right
-    { x: 180, y: 440 },  // Bottom left
-    { x: 820, y: 440 },  // Bottom right
+    { x: 200, y: 220 },  // Top left
+    { x: 820, y: 220 },  // Top right
+    { x: 200, y: 460 },  // Bottom left
+    { x: 820, y: 460 },  // Bottom right
   ];
 
   // State to track canvas dimensions for accurate drop zone positioning
@@ -841,17 +1129,23 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
   }, [appRef.current]);
 
   return (
-    <div ref={containerRef} className="w-full h-full flex items-center justify-center overflow-hidden relative">
+    <div ref={containerRef} className="w-full h-full flex items-center justify-center overflow-hidden relative bg-gradient-to-br from-[#120d0a] via-[#1c1511] to-[#0a0806]">
+      {/* Atmospheric layers */}
+      <div className="pointer-events-none absolute inset-0 opacity-40 mix-blend-screen" style={{ backgroundImage: 'radial-gradient(circle at 20% 30%, rgba(233,166,115,0.25), transparent 25%), radial-gradient(circle at 80% 70%, rgba(88,176,204,0.25), transparent 25%)' }} />
+      <div className="pointer-events-none absolute inset-0 opacity-25" style={{ backgroundImage: 'repeating-linear-gradient(0deg, rgba(255,255,255,0.06), rgba(255,255,255,0.06) 1px, transparent 1px, transparent 3px)' }} />
+      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(0,0,0,0)_0%,rgba(0,0,0,0.65)_70%)]" />
+
       {/* HTML drop zones overlaid on canvas for drag-and-drop */}
       {onDropOnPersona && personas.slice(0, 4).map((persona, index) => {
         const pos = deskPositions[index];
         // Convert canvas coordinates to actual screen coordinates
         // Desk is positioned at pos.x, pos.y (center of desk)
+        // deskPositions are station top-lefts (match desk.x/desk.y in Pixi)
         const x = canvasScale.offsetX + (pos.x * canvasScale.scale);
         const y = canvasScale.offsetY + (pos.y * canvasScale.scale);
-        // Drop zone size matches desk size: 140x64, scaled
-        const width = 140 * canvasScale.scale;
-        const height = 64 * canvasScale.scale;
+        // Drop zone size matches desk footprint (~160x90), scaled
+        const width = 170 * canvasScale.scale;
+        const height = 100 * canvasScale.scale;
         
         return (
           <div
@@ -862,7 +1156,7 @@ export default function RetroOffice({ personas, tasks, inboxCount = 0, dayStarte
               top: `${y}px`,
               width: `${width}px`,
               height: `${height}px`,
-              transform: 'translate(-50%, -50%)',
+              transform: 'none',
               zIndex: 10000, // Very high z-index to be above canvas
               position: 'absolute',
             }}
@@ -929,15 +1223,54 @@ function safeAddChild(stage: PIXI.Container, child: PIXI.DisplayObject | null) {
 function updateOfficeState(
   tasks: Task[],
   personas: Persona[],
-  scene: { personaSprites: Map<string, any>; doneCountText: PIXI.Text | null; postman: any },
+  scene: { personaSprites: Map<string, any>; doneCountText: PIXI.Text | null; postman: any; inboxStack?: PIXI.Container; inboxLabel?: PIXI.Text; doneStack?: PIXI.Container; doneLabel?: PIXI.Text },
   inboxCount: number,
   dayStartedAt?: string | null
 ) {
   const doneCount = tasks.filter(t => t.status === 'done').length;
+  const doneToday = (() => {
+    const today = new Date();
+    return tasks.filter(t => {
+      if (t.status !== 'done' || !t.completedAt) return false;
+      const d = new Date(t.completedAt);
+      return d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate();
+    }).length;
+  })();
   
   // Update done count
   if (scene.doneCountText) {
     scene.doneCountText.text = `Done: ${doneCount}`;
+  }
+
+  if (scene.inboxLabel) scene.inboxLabel.text = `Inbox: ${inboxCount}`;
+  if (scene.doneLabel) scene.doneLabel.text = `Done: ${doneToday}`;
+  if (scene.inboxStack) {
+    scene.inboxStack.removeChildren();
+    const count = Math.min(inboxCount, 6);
+    for (let i = 0; i < count; i++) {
+      const card = new PIXI.Graphics();
+      card.beginFill(0xf3f0e7);
+      card.lineStyle(1, 0x8b7355, 1);
+      card.drawRect(0, 0, 10, 14);
+      card.endFill();
+      card.x = i * 3;
+      card.y = -i * 2;
+      scene.inboxStack.addChild(card);
+    }
+  }
+  if (scene.doneStack) {
+    scene.doneStack.removeChildren();
+    const count = Math.min(doneToday, 6);
+    for (let i = 0; i < count; i++) {
+      const card = new PIXI.Graphics();
+      card.beginFill(0xf3f0e7);
+      card.lineStyle(1, 0x6b7f94, 1);
+      card.drawRect(0, 0, 10, 14);
+      card.endFill();
+      card.x = i * 3;
+      card.y = -i * 2;
+      scene.doneStack.addChild(card);
+    }
   }
   
   // Postman logic: Only appears when actively delivering (triggered by queuePostmanDelivery)
@@ -949,7 +1282,7 @@ function updateOfficeState(
     const personaData = scene.personaSprites.get(persona.id);
     if (!personaData) return;
     
-    const { bubble, queueText, sprite, taskPile, priorityFlag } = personaData;
+    const { bubble, queueText, sprite, taskPile, priorityFlag, workLight } = personaData;
     
     // Hide personas if day hasn't started
     if (!dayStartedAt) {
@@ -958,6 +1291,7 @@ function updateOfficeState(
       queueText.visible = false;
       if (taskPile) taskPile.visible = false;
       if (priorityFlag) priorityFlag.visible = false;
+      if (workLight) workLight.visible = false;
       return;
     }
     
@@ -975,6 +1309,10 @@ function updateOfficeState(
     
     // Update working state for animation
     personaData.isWorking = !!workingTask;
+    if (workLight) {
+      workLight.visible = !!workingTask;
+      workLight.alpha = !!workingTask ? 0.14 : 0;
+    }
     
     // Dynamic speech bubbles - only show for meaningful states
     if (workingTask && queuedCount > 4) {
@@ -1065,66 +1403,202 @@ function buildScene(
   const officeContainer = new PIXI.Container();
   officeContainer.sortableChildren = true; // Enable z-index sorting!
   scene.officeContainer = officeContainer;
+
+  // Desk positions in canvas coordinates (W=1200, H=650)
+  const deskPositions = [
+    { x: 200, y: 220 },  // Top left
+    { x: 820, y: 220 },  // Top right
+    { x: 200, y: 460 },  // Bottom left
+    { x: 820, y: 460 },  // Bottom right
+  ];
   
-  // Add floor tiles FIRST (lowest z-index, should be at bottom)
-  // For now, use a simple Graphics rectangle as floor (TilingSprite has rendering issues in PIXI v8)
+  // Background layers
+  const backgroundLayer = new PIXI.Container();
+  backgroundLayer.sortableChildren = true;
+  const wall = new PIXI.Graphics();
+  wall.rect(0, 0, W, 80).fill(0x3b302c);
+  wall.zIndex = -3;
+  backgroundLayer.addChild(wall);
+
+  const windowStrip = new PIXI.Graphics();
+  windowStrip.rect(40, 26, W - 80, 28).fill(0x262d33);
+  windowStrip.zIndex = -2;
+  backgroundLayer.addChild(windowStrip);
+
+  // Parallax stars
+  const stars = new PIXI.Graphics();
+  for (let i = 0; i < 25; i++) {
+    const x = 50 + Math.random() * (W - 100);
+    const y = 30 + Math.random() * 16;
+    stars.beginFill(0x8ab6ff, Math.random() * 0.4 + 0.2);
+    stars.drawRect(x, y, 2, 2);
+    stars.endFill();
+  }
+  stars.zIndex = -1;
+  backgroundLayer.addChild(stars);
+
+  officeContainer.addChild(backgroundLayer);
+
+  // Floor and desk pads
   const floor = new PIXI.Graphics();
-  floor.rect(30, 80, W - 60, H - 100).fill(0xc7bea8); // Beige color matching tile texture
-  // Add some tile-like pattern with lines
-  floor.setStrokeStyle({ width: 1, color: 0xa89f8c });
-  // Draw grid lines to simulate tiles
-  const tileWidth = 32;
-  const tileHeight = 16;
-  for (let x = 30; x < W - 30; x += tileWidth) {
+  floor.rect(16, 80, W - 32, H - 96).fill(0xb8ab96);
+  floor.setStrokeStyle({ width: 1, color: 0x9c8d7a, alpha: 0.9 });
+  const tileWidth = 48;
+  const tileHeight = 32;
+  for (let x = 16; x < W - 16; x += tileWidth) {
     floor.moveTo(x, 80);
-    floor.lineTo(x, H - 20);
+    floor.lineTo(x, H - 16);
   }
-  for (let y = 80; y < H - 20; y += tileHeight) {
-    floor.moveTo(30, y);
-    floor.lineTo(W - 30, y);
+  for (let y = 80; y < H - 16; y += tileHeight) {
+    floor.moveTo(16, y);
+    floor.lineTo(W - 16, y);
   }
-  floor.zIndex = -1; // Floor should be at the very bottom
-  floor.visible = true;
-  floor.alpha = 1;
+          // Punctuated dots inside tiles (3 per tile, random jitter)
+          floor.beginFill(0x8f8372, 0.9);
+          for (let x = 16; x < W - 16; x += tileWidth) {
+            for (let y = 80; y < H - 16; y += tileHeight) {
+              const dots = [
+                { dx: tileWidth * 0.25, dy: tileHeight * 0.35 },
+                { dx: tileWidth * 0.55, dy: tileHeight * 0.15 },
+                { dx: tileWidth * 0.45, dy: tileHeight * 0.65 },
+              ];
+              dots.forEach(({ dx, dy }) => {
+                const dotX = x + dx + (Math.random() - 0.5) * 3;
+                const dotY = y + dy + (Math.random() - 0.5) * 3;
+                floor.drawRect(dotX, dotY, 2, 2);
+              });
+            }
+          }
+          floor.endFill();
+  floor.zIndex = -1;
   officeContainer.addChild(floor);
-  // Move floor to the back of the container to ensure it renders first
-  officeContainer.setChildIndex(floor, 0);
-  console.log('✅ Floor tiles added to scene at z-index -1, position:', { 
-    x: floor.x, 
-    y: floor.y, 
-    width: W - 60, 
-    height: H - 100,
-    visible: floor.visible,
-    alpha: floor.alpha,
-    zIndex: floor.zIndex,
-    parent: floor.parent?.constructor.name,
-    inContainer: officeContainer.children.includes(floor),
-    containerIndex: officeContainer.getChildIndex(floor)
+
+  const padColors = [0xd5c7b4, 0xc7d1d8, 0xd7c5d1, 0xd0cbbd];
+  // deskPositions here are station top-lefts; center pads under desks
+  deskPositions.forEach((pos, idx) => {
+    const color = padColors[idx] ?? 0xd5c7b4;
+    const centerX = pos.x + 80;
+    const centerY = pos.y + 40;
+    const g = new PIXI.Graphics();
+    g.beginFill(color, 0.18);
+    g.drawRoundedRect(centerX - 90, centerY - 60, 180, 120, 8);
+    g.endFill();
+    g.zIndex = 0;
+    officeContainer.addChild(g);
   });
+
+  // Inbox and done props (tucked near top corners, above pads)
+  const inboxTray = new PIXI.Container();
+  inboxTray.zIndex = 5;
+  const inboxBody = new PIXI.Graphics();
+  inboxBody.beginFill(0xc8b298).drawRoundedRect(60, 92, 120, 56, 6).endFill();
+  inboxBody.lineStyle(2, 0x8b7355).moveTo(60, 118).lineTo(180, 118);
+  inboxTray.addChild(inboxBody);
+  const inboxStack = new PIXI.Container();
+  inboxStack.x = 70;
+  inboxStack.y = 98;
+  inboxTray.addChild(inboxStack);
+  const inboxLabel = new PIXI.Text({
+    text: 'Inbox: 0',
+    style: { fontFamily: 'Courier New', fontSize: 12, fill: 0x2a1f1b, fontWeight: 'bold' },
+  });
+  inboxLabel.x = 66;
+  inboxLabel.y = 72;
+  inboxLabel.zIndex = 6;
+  inboxTray.addChild(inboxLabel);
+  officeContainer.addChild(inboxTray);
+
+  const doneShelf = new PIXI.Container();
+  doneShelf.zIndex = 5;
+  const doneBody = new PIXI.Graphics();
+  doneBody.beginFill(0xb3c7d6).drawRoundedRect(W - 190, 92, 120, 56, 6).endFill();
+  doneBody.lineStyle(2, 0x6b7f94).moveTo(W - 190, 118).lineTo(W - 70, 118);
+  doneShelf.addChild(doneBody);
+  const doneStack = new PIXI.Container();
+  doneStack.x = W - 180;
+  doneStack.y = 98;
+  doneShelf.addChild(doneStack);
+  const doneLabel = new PIXI.Text({
+    text: 'Done: 0',
+    style: { fontFamily: 'Courier New', fontSize: 12, fill: 0x2a1f1b, fontWeight: 'bold' },
+  });
+  doneLabel.x = W - 185;
+  doneLabel.y = 72;
+  doneLabel.zIndex = 6;
+  doneShelf.addChild(doneLabel);
+  officeContainer.addChild(doneShelf);
+
+  (scene as any).inboxStack = inboxStack;
+  (scene as any).inboxLabel = inboxLabel;
+  (scene as any).doneStack = doneStack;
+  (scene as any).doneLabel = doneLabel;
+
+  // Neon header
+  const headerStyle = new PIXI.TextStyle({
+    fill: 0xf5f0e6,
+    fontFamily: 'Courier New',
+    fontSize: 24,
+    fontWeight: '900',
+    letterSpacing: 4,
+    dropShadow: true,
+    dropShadowColor: '#d4a574',
+    dropShadowBlur: 0,
+    dropShadowDistance: 2,
+  });
+  const header = new PIXI.Text('AGENT OFFICE', headerStyle);
+  header.x = W / 2 - header.width / 2;
+  header.y = 24;
+  header.zIndex = 5;
+  officeContainer.addChild(header);
   
   // Build meeting room (will be added to stage later, on top)
   const meetingRoom = new PIXI.Container();
   meetingRoom.visible = false;
   scene.meetingRoomContainer = meetingRoom;
   
-  // Meeting room background
+  // Meeting room background (match office palette)
   const bg = new PIXI.Graphics();
-  bg.rect(0, 0, W, H).fill(0x2b2b2b);
+  bg.rect(0, 0, W, H).fill(0xb8ab96);
   meetingRoom.addChild(bg);
   
-  // Floor
+  // Tile floor (punctuated)
   const meetingFloor = new PIXI.Graphics();
-  meetingFloor.rect(0, 280, W, H - 280).fill(0x6b5b4f);
+  meetingFloor.rect(16, 80, W - 32, H - 96).fill(0xb8ab96);
+  meetingFloor.setStrokeStyle({ width: 1, color: 0x9c8d7a, alpha: 0.9 });
+  const tileWidth = 48;
+  const tileHeight = 32;
+  for (let x = 16; x < W - 16; x += tileWidth) {
+    meetingFloor.moveTo(x, 80);
+    meetingFloor.lineTo(x, H - 16);
+  }
+  for (let y = 80; y < H - 16; y += tileHeight) {
+    meetingFloor.moveTo(16, y);
+    meetingFloor.lineTo(W - 16, y);
+  }
+  meetingFloor.beginFill(0x8f8372, 0.9);
+  for (let x = 16; x < W - 16; x += tileWidth) {
+    for (let y = 80; y < H - 16; y += tileHeight) {
+      const dots = [
+        { dx: tileWidth * 0.25, dy: tileHeight * 0.35 },
+        { dx: tileWidth * 0.55, dy: tileHeight * 0.15 },
+        { dx: tileWidth * 0.45, dy: tileHeight * 0.65 },
+      ];
+      dots.forEach(({ dx, dy }) => {
+        meetingFloor.drawRect(x + dx, y + dy, 2, 2);
+      });
+    }
+  }
+  meetingFloor.endFill();
   meetingRoom.addChild(meetingFloor);
   
-  // Walls
-  const wall = new PIXI.Graphics();
-  wall.rect(0, 0, W, 280).fill(0x3b2f2a);
-  meetingRoom.addChild(wall);
+  // Walls strip
+  const meetingWall = new PIXI.Graphics();
+  meetingWall.rect(0, 0, W, 80).fill(0x3b302c);
+  meetingRoom.addChild(meetingWall);
   
   // Wall trim
   const trim = new PIXI.Graphics();
-  trim.rect(0, 278, W, 4).fill(0x4a3a34);
+  trim.rect(0, 78, W, 4).fill(0x2a211c);
   meetingRoom.addChild(trim);
   
   // Door (left)
@@ -1427,13 +1901,7 @@ function buildScene(
   });
 
   // Stations (desks)
-  // Position desks based on personas (up to 4)
-  const deskPositions = [
-    { x: 180, y: 200 },  // Top left
-    { x: 820, y: 200 },  // Top right
-    { x: 180, y: 440 },  // Bottom left
-    { x: 820, y: 440 },  // Bottom right
-  ];
+  // Position desks based on personas (up to 4) - match global positions for pads/drop zones
 
   const stationSprites: Record<string, any> = {};
 
@@ -1534,6 +2002,25 @@ function buildScene(
       desk.zIndex = 20; // Desk should be behind personas (100) but in front of walls (10)
       officeContainer.addChild(desk);
 
+      // Working-only desk light (subtle cone)
+      const workLight = new PIXI.Graphics();
+      const lightCenterX = s.x + 80;
+      const lightCenterY = s.y + 40;
+      workLight.beginFill(0xfff2b3, 0.0);
+      workLight.drawPolygon([
+        lightCenterX, lightCenterY - 160,
+        lightCenterX - 140, lightCenterY + 70,
+        lightCenterX + 140, lightCenterY + 70,
+      ]);
+      workLight.endFill();
+      workLight.beginFill(0xfff2b3, 0.0);
+      workLight.drawEllipse(lightCenterX, lightCenterY + 50, 150, 70);
+      workLight.endFill();
+      workLight.blendMode = 'screen';
+      workLight.zIndex = 12;
+      workLight.visible = false;
+      officeContainer.addChild(workLight);
+
       // Label removed - now using nameplate on cubicle wall
 
       // Desk nameplate plaque (on the front wall of cubicle)
@@ -1576,18 +2063,19 @@ function buildScene(
     const p = personas[i];
     const color = personaColors[i];
     try {
-      const sprite = makePersona(app, color);
-      if (!sprite) {
+      const animated = makePersonaAnimated(app, color);
+      if (!animated) {
         console.error('Failed to create sprite for', p.name);
         continue;
       }
+      const sprite = animated.sprite;
       const station = stationSprites[p.id];
       if (!station) {
         console.error('Station not found for', p.name, 'with ID:', p.id);
         continue;
       }
       const baseX = station.pos.x + 10;
-      const baseY = station.pos.y - 20; // Adjusted to fit in cubicle better
+      const baseY = station.pos.y - 16; // Slight lift for new rugs
       sprite.x = baseX;
       sprite.y = baseY;
       sprite.interactive = true;
@@ -1607,22 +2095,62 @@ function buildScene(
       bubble.x = sprite.x + 20;
       bubble.y = baseY - 30;
       bubble.zIndex = 110; // Speech bubble above personas
+      bubble.visible = false; // Hidden by default; show only when working
       officeContainer.addChild(bubble);
-      bubble.hide();
       
-      // Create queue count text
+      // Create persona badge
+      const badge = new PIXI.Container();
+      badge.zIndex = 120;
+
+      const badgeBg = new PIXI.Graphics();
+      badgeBg.beginFill(0x1a120f, 0.95);
+      badgeBg.drawRoundedRect(0, 0, 180, 52, 10);
+      badgeBg.endFill();
+      badgeBg.lineStyle(2, 0xd4a574);
+      badgeBg.drawRoundedRect(0, 0, 180, 52, 10);
+      badge.addChild(badgeBg);
+
+      const nameText = new PIXI.Text({
+        text: `${p.icon} ${p.name}`,
+        style: {
+          fontFamily: 'Courier New',
+          fontSize: 13,
+          fill: 0xf5f0e6,
+          fontWeight: 'bold',
+        }
+      });
+      nameText.x = 10;
+      nameText.y = 6;
+      badge.addChild(nameText);
+
       const queueText = new PIXI.Text({
         text: 'Queue: 0',
         style: {
-          fontFamily: 'monospace',
+          fontFamily: 'Courier New',
           fontSize: 12,
+          fill: 0xf5f0e6,
+        }
+      });
+      queueText.x = 10;
+      queueText.y = 24;
+      badge.addChild(queueText);
+
+      // Current task snippet placeholder (updated in state)
+      const taskSnippet = new PIXI.Text({
+        text: '',
+        style: {
+          fontFamily: 'Courier New',
+          fontSize: 11,
           fill: 0xd4a574,
         }
       });
-      queueText.x = station.pos.x + 5;
-      queueText.y = station.pos.y + 80;
-      queueText.zIndex = 40; // Queue text on desk
-      officeContainer.addChild(queueText);
+      taskSnippet.x = 95;
+      taskSnippet.y = 24;
+      badge.addChild(taskSnippet);
+
+      badge.x = station.pos.x - 30;
+      badge.y = station.pos.y - 62;
+      officeContainer.addChild(badge);
       
       // Create task pile container (visual stack of cards on desk)
       const taskPile = new PIXI.Container();
@@ -1668,8 +2196,11 @@ function buildScene(
       // Store in scene ref for updates (with animation data)
       scene.personaSprites.set(p.id, { 
         sprite, 
+        animations: animated.animations,
+        currentAnim: 'idle',
         bubble, 
         queueText, 
+        taskSnippet,
         station,
         baseY,
         animOffset: Math.random() * Math.PI * 2, // Random phase for variety
@@ -1678,6 +2209,7 @@ function buildScene(
         deskY: station.pos.y,
         taskPile,
         priorityFlag,
+        workLight,
         baseX,
         targetX: baseX,
         targetY: baseY,
@@ -2008,8 +2540,13 @@ function makePostman(app: PIXI.Application): PIXI.Sprite {
   }
 }
 
-function makePersona(app: PIXI.Application, shirt = 0x3b6aa3): PIXI.Sprite {
+type PersonaAnimName = 'idle' | 'walk' | 'type';
+
+function personaFrame(app: PIXI.Application, shirt: number, pose: { armSwing?: number; legSwing?: number; typing?: number }): PIXI.Texture | null {
   const g = new PIXI.Graphics();
+  const armSwing = pose.armSwing ?? 0;
+  const legSwing = pose.legSwing ?? 0;
+  const typing = pose.typing ?? 0;
 
   // head (rounder)
   g.beginFill(0xd9b38c);
@@ -2020,8 +2557,6 @@ function makePersona(app: PIXI.Application, shirt = 0x3b6aa3): PIXI.Sprite {
   g.beginFill(0x1f1f1f);
   g.drawRoundedRect(6, 0, 12, 5, 1);
   g.endFill();
-  
-  // Hair detail
   g.beginFill(0x0f0f0f);
   g.drawRect(8, 1, 2, 3);
   g.drawRect(14, 1, 2, 3);
@@ -2032,8 +2567,6 @@ function makePersona(app: PIXI.Application, shirt = 0x3b6aa3): PIXI.Sprite {
   g.drawRect(9, 5, 2, 2);
   g.drawRect(13, 5, 2, 2);
   g.endFill();
-  
-  // Eye whites
   g.beginFill(0xffffff);
   g.drawRect(9, 5, 1, 1);
   g.drawRect(13, 5, 1, 1);
@@ -2050,72 +2583,84 @@ function makePersona(app: PIXI.Application, shirt = 0x3b6aa3): PIXI.Sprite {
   g.beginFill(shirt);
   g.drawRect(5, 12, 14, 14);
   g.endFill();
-  
-  // Collar
   g.beginFill(0xffffff);
   g.drawRect(8, 12, 8, 3);
   g.endFill();
-  
-  // Buttons
   g.beginFill(0x2a2a2a);
   g.circle(12, 16, 1);
   g.circle(12, 20, 1);
   g.endFill();
 
-  // arms
+  // arms (swing or typing)
   g.beginFill(shirt);
-  g.drawRect(3, 14, 3, 10);
-  g.drawRect(18, 14, 3, 10);
+  if (typing > 0) {
+    const lift = Math.round(typing);
+    g.drawRect(4, 14 + lift, 3, 8);
+    g.drawRect(17, 14 + lift, 3, 8);
+  } else {
+    g.drawRect(3, 14 + armSwing, 3, 10);
+    g.drawRect(18, 14 - armSwing, 3, 10);
+  }
   g.endFill();
-  
   // hands
   g.beginFill(0xd9b38c);
-  g.circle(4, 24, 2);
-  g.circle(20, 24, 2);
+  if (typing > 0) {
+    const lift = Math.round(typing);
+    g.circle(5, 23 + lift, 2);
+    g.circle(19, 23 + lift, 2);
+  } else {
+    g.circle(4, 24 + armSwing, 2);
+    g.circle(20, 24 - armSwing, 2);
+  }
   g.endFill();
 
   // legs
   g.beginFill(0x2a2a2a);
-  g.drawRect(7, 26, 4, 8);
-  g.drawRect(13, 26, 4, 8);
+  g.drawRect(7 + legSwing, 26, 4, 8);
+  g.drawRect(13 - legSwing, 26, 4, 8);
   g.endFill();
-  
   // shoes
   g.beginFill(0x1a1a1a);
-  g.drawRect(6, 33, 5, 3);
-  g.drawRect(13, 33, 5, 3);
+  g.drawRect(6 + legSwing, 33, 5, 3);
+  g.drawRect(13 - legSwing, 33, 5, 3);
   g.endFill();
 
   try {
     const texture = app.renderer.generateTexture(g);
-    if (!texture || !texture.source) {
-      // Fallback if texture generation fails
-      const fallback = new PIXI.Graphics();
-      fallback.beginFill(shirt);
-      fallback.drawRect(0, 0, 24, 32);
-      fallback.endFill();
-      const fallbackTexture = app.renderer.generateTexture(fallback);
-      if (!fallbackTexture) {
-        console.error('Failed to generate fallback persona texture');
-        return null as any;
-      }
-      const sp = new PIXI.Sprite(fallbackTexture);
-      if (!sp) return null as any;
-      sp.scale.set(2);
-      return sp;
-    }
+    if (!texture?.source) return null;
     texture.source.scaleMode = 'nearest';
-    const sp = new PIXI.Sprite(texture);
-    if (!sp) {
-      console.error('Failed to create persona sprite');
-      return null as any;
-    }
-    sp.scale.set(2); // "game sprite" sized up
-    return sp;
-  } catch (e) {
-    console.error('Error creating persona:', e);
-    return null as any;
+    return texture;
+  } catch {
+    return null;
   }
+}
+
+function makePersonaAnimated(app: PIXI.Application, shirt = 0x3b6aa3): { sprite: PIXI.AnimatedSprite; animations: Record<PersonaAnimName, PIXI.Texture[]> } | null {
+  const idle = [
+    personaFrame(app, shirt, { armSwing: 0, legSwing: 0 }),
+    personaFrame(app, shirt, { armSwing: 1, legSwing: 0 }),
+  ].filter(Boolean) as PIXI.Texture[];
+  const walk = [
+    personaFrame(app, shirt, { armSwing: -1, legSwing: 1 }),
+    personaFrame(app, shirt, { armSwing: 0, legSwing: 0 }),
+    personaFrame(app, shirt, { armSwing: 1, legSwing: -1 }),
+    personaFrame(app, shirt, { armSwing: 0, legSwing: 0 }),
+  ].filter(Boolean) as PIXI.Texture[];
+  const type = [
+    personaFrame(app, shirt, { typing: 0 }),
+    personaFrame(app, shirt, { typing: 1 }),
+    personaFrame(app, shirt, { typing: 2 }),
+    personaFrame(app, shirt, { typing: 1 }),
+  ].filter(Boolean) as PIXI.Texture[];
+
+  const base = idle.length ? idle : walk.length ? walk : type;
+  if (!base.length) return null;
+
+  const sprite = new PIXI.AnimatedSprite(base);
+  sprite.scale.set(2);
+  sprite.animationSpeed = 0.12;
+  sprite.play();
+  return { sprite, animations: { idle, walk, type } };
 }
 
 function speechBubble(text: string): PIXI.Container & { show: () => void; hide: () => void } {
@@ -2181,68 +2726,26 @@ function speechBubble(text: string): PIXI.Container & { show: () => void; hide: 
 }
 
 function addFloorDecorations(app: PIXI.Application, container: PIXI.Container) {
-  // Scatter some decorative items on the floor - repositioned for larger canvas
-  const decorations = [
-    { x: 300, y: 140, type: 'paper' },   // Top area, visible
-    { x: 600, y: 220, type: 'clip' },    // Center area
-    { x: 900, y: 300, type: 'paper' },   // Right area
-    { x: 400, y: 460, type: 'clip' },    // Bottom left
-    { x: 750, y: 520, type: 'paper' },   // Bottom right
-    { x: 550, y: 350, type: 'clip' },    // Center
-    { x: 200, y: 280, type: 'paper' },   // Left center
-    { x: 1000, y: 450, type: 'clip' },   // Bottom right area
-  ];
-
-  for (const dec of decorations) {
-    try {
-      const item = new PIXI.Graphics();
-      
-      if (dec.type === 'paper') {
-        // Small paper/document - make bigger
-        item.beginFill(0xf5f5dc);
-        item.drawRect(0, 0, 12, 16);
-        item.endFill();
-        item.lineStyle(2, 0xd0d0c0, 1);
-        item.drawRect(0, 0, 12, 16);
-        // Fold line
-        item.lineStyle(1, 0xc0c0b0, 0.8);
-        item.moveTo(6, 0);
-        item.lineTo(6, 16);
-        // Text lines
-        item.lineStyle(1, 0xc0c0b0, 0.5);
-        item.moveTo(2, 4);
-        item.lineTo(10, 4);
-        item.moveTo(2, 8);
-        item.lineTo(10, 8);
-      } else if (dec.type === 'clip') {
-        // Paper clip - make bigger
-        item.beginFill(0x808080);
-        item.drawRect(0, 0, 10, 4);
-        item.endFill();
-        item.lineStyle(1, 0x606060, 1);
-        item.drawRect(0, 0, 10, 4);
-        // Clip detail
-        item.beginFill(0x606060);
-        item.drawRect(2, 1, 6, 2);
-        item.endFill();
-      }
-      
-      if (item) {
-        item.x = dec.x;
-        item.y = dec.y;
-        container.addChild(item);
-      }
-    } catch (e) {
-      console.error('Error creating floor decoration:', e);
-    }
+  // Subtle scatter on the floor (avoid bright "paper" artifacts on light tiles)
+  const specks = new PIXI.Graphics();
+  specks.zIndex = 1; // Above floor, below desks
+  specks.beginFill(0x8f8372, 0.22);
+  for (let i = 0; i < 80; i++) {
+    const x = 40 + Math.random() * (W - 80);
+    const y = 100 + Math.random() * (H - 140);
+    const w = Math.random() > 0.9 ? 3 : 2;
+    const h = Math.random() > 0.9 ? 3 : 2;
+    specks.drawRect(x, y, w, h);
   }
+  specks.endFill();
+  container.addChild(specks);
 }
 
 function addPlants(app: PIXI.Application, container: PIXI.Container) {
   // Plant positions - adjusted for larger canvas
   const plantPositions = [
-    { x: 80, y: 120 },     // Top left corner
-    { x: 1080, y: 140 },   // Top right corner
+    { x: 60, y: 170 },     // Top left corner (below inbox)
+    { x: 1120, y: 170 },   // Top right corner (below done)
     { x: 60, y: 570 },     // Bottom left corner
     { x: 1100, y: 550 },   // Bottom right corner
     { x: 580, y: 90 },     // Top center left
@@ -2254,6 +2757,7 @@ function addPlants(app: PIXI.Application, container: PIXI.Container) {
     if (plant) {
       plant.x = pos.x;
       plant.y = pos.y;
+      plant.zIndex = 10;
       container.addChild(plant);
     }
   }

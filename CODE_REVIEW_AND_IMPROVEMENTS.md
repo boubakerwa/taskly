@@ -492,3 +492,6 @@ await updateTask(settings.id, { dayStartedAt: undefined } as any);
 
 *This review focuses on making the app actually usable for day-to-day IT consulting work. Prioritize speed and efficiency over features.*
 
+
+
+

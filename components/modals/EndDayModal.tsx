@@ -131,3 +131,6 @@ export default function EndDayModal({ stats, onClose, onConfirmEndDay }: EndDayM
   );
 }
 
+
+
+

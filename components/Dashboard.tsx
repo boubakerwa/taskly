@@ -28,6 +28,7 @@ import { logActivity } from '@/lib/activityLog';
 import { getNextTaskRecommendation } from '@/lib/recommendations';
 import { playSound } from '@/lib/sounds';
 import { db } from '@/lib/db';
+import { emitEvent } from '@/lib/events';
 import { 
   createTask, 
   updateTask, 
@@ -54,22 +55,24 @@ export default function Dashboard() {
   const loading = personas.length === 0 && allTasks.length === 0; // Only loading on first mount
   const defaultPersonaId = settings?.defaultPersonaId || personas[0]?.id || '';
   
-  // Session-based dayStartedAt - always starts fresh when app loads
-  // Store in component state, not persisted to DB
-  const [sessionDayStartedAt, setSessionDayStartedAt] = useState<string | null>(null);
+  // Day state (persisted + session awareness)
+  const [dayStartedAt, setDayStartedAt] = useState<string | null>(null);
+  const [resumePrompt, setResumePrompt] = useState<{ startedAt: string; stale: boolean } | null>(null);
   
-  // Use session state instead of persisted state
-  const dayStartedAt = sessionDayStartedAt;
-  
-  // Reset day on app load - always start fresh
+  // Load persisted day state and prompt to resume if present
   useEffect(() => {
-    console.log('🚀 App loaded - resetting day state');
-    if (settings?.dayStartedAt) {
-      // Clear persisted dayStartedAt on app load
-      updateSettings({ dayStartedAt: undefined }).catch(console.error);
+    const persisted = settings?.dayStartedAt ?? null;
+    if (persisted && !dayStartedAt && !resumePrompt) {
+      const persistedDate = new Date(persisted);
+      const now = new Date();
+      const stale = !(
+        persistedDate.getFullYear() === now.getFullYear() &&
+        persistedDate.getMonth() === now.getMonth() &&
+        persistedDate.getDate() === now.getDate()
+      );
+      setResumePrompt({ startedAt: persisted, stale });
     }
-    setSessionDayStartedAt(null);
-  }, []); // Only run on mount
+  }, [settings?.dayStartedAt, dayStartedAt, resumePrompt]);
   
   // Extract all unique tags (memoized for performance)
   const allTags = useMemo(() => {
@@ -92,7 +95,7 @@ export default function Dashboard() {
   const [showEndDay, setShowEndDay] = useState(false);
   const [dayStats, setDayStats] = useState<DayStats | null>(null);
   const [showActivityLog, setShowActivityLog] = useState(false);
-  const [focusTask, setFocusTask] = useState<Task | null>(null);
+  const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
   const [showSetTimer, setShowSetTimer] = useState(false);
   const [timerPersona, setTimerPersona] = useState<Persona | null>(null);
   const [personaTimers, setPersonaTimers] = useState<Map<string, { 
@@ -100,16 +103,64 @@ export default function Dashboard() {
     duration: number; 
     notified: boolean;
   }>>(new Map());
+
+  const timersToRecord = (timers: Map<string, { endTime: number; duration: number; notified: boolean }>) => {
+    const record: Record<string, { endTime: number; duration: number; notified?: boolean }> = {};
+    timers.forEach((timer, personaId) => {
+      record[personaId] = { endTime: timer.endTime, duration: timer.duration, notified: timer.notified };
+    });
+    return record;
+  };
+
+  const recordToTimers = (record: Record<string, { endTime: number; duration: number; notified?: boolean }>) => {
+    const map = new Map<string, { endTime: number; duration: number; notified: boolean }>();
+    Object.entries(record).forEach(([personaId, timer]) => {
+      // Ignore expired timers
+      if (Date.now() > timer.endTime + 5000) return;
+      map.set(personaId, {
+        endTime: timer.endTime,
+        duration: timer.duration,
+        notified: !!timer.notified,
+      });
+    });
+    return map;
+  };
   const [showBreakReminder, setShowBreakReminder] = useState(false);
   const [lastBreakReminderTime, setLastBreakReminderTime] = useState<number>(0);
   const [showOffice, setShowOffice] = useState(true); // Office is the main view, default to showing
-  const [showTodaySidebar, setShowTodaySidebar] = useState(false); // Today view as optional sidebar
+  const [showTodaySidebar, setShowTodaySidebar] = useState(true); // Today view defaults to visible (docked)
   const [quickTriageTask, setQuickTriageTask] = useState<{ task: Task; position: { x: number; y: number } } | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{ message: string; onConfirm: () => void; type?: 'danger' | 'warning' | 'info' } | null>(null);
   const [dismissedRecommendation, setDismissedRecommendation] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [showKeyboardHelp, setShowKeyboardHelp] = useState(false);
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
+
+  const focusTask = useMemo(
+    () => (focusTaskId ? allTasks.find(t => t.id === focusTaskId) ?? null : null),
+    [focusTaskId, allTasks]
+  );
+  
+  const todayPinnedCount = useMemo(
+    () => allTasks.filter(t => t.pinnedToday && t.status !== 'done').length,
+    [allTasks]
+  );
+  const workingCount = useMemo(
+    () => allTasks.filter(t => t.status === 'working').length,
+    [allTasks]
+  );
+  const doneTodayCount = useMemo(() => {
+    const today = new Date();
+    return allTasks.filter(t => {
+      if (t.status !== 'done' || !t.completedAt) return false;
+      const completed = new Date(t.completedAt);
+      return (
+        completed.getFullYear() === today.getFullYear() &&
+        completed.getMonth() === today.getMonth() &&
+        completed.getDate() === today.getDate()
+      );
+    }).length;
+  }, [allTasks]);
 
   // Load settings on mount (for dayStartedAt)
   useEffect(() => {
@@ -122,6 +173,27 @@ export default function Dashboard() {
     }
   }, [settings, personas, defaultPersonaId]);
 
+  // Resume focus session from persisted settings
+  useEffect(() => {
+    const persistedFocusTaskId = settings?.focusTaskId ?? null;
+    if (!persistedFocusTaskId) return;
+    if (focusTaskId) return;
+    const task = allTasks.find(t => t.id === persistedFocusTaskId);
+    if (!task || task.status !== 'working') {
+      updateSettings({ focusTaskId: null }).catch(console.error);
+      return;
+    }
+    setFocusTaskId(persistedFocusTaskId);
+  }, [settings?.focusTaskId, focusTaskId, allTasks]);
+
+  // Rehydrate timers from persisted settings
+  useEffect(() => {
+    const persisted = settings?.personaTimers ?? null;
+    if (!persisted) return;
+    if (personaTimers.size > 0) return;
+    setPersonaTimers(recordToTimers(persisted));
+  }, [settings?.personaTimers, personaTimers.size]);
+
   // Timer tick system
   useEffect(() => {
     const interval = setInterval(() => {
@@ -131,11 +203,11 @@ export default function Dashboard() {
 
       updatedTimers.forEach((timer, personaId) => {
         if (now >= timer.endTime && !timer.notified) {
-          // Timer completed!
-          const persona = personas.find(p => p.id === personaId);
-          if (persona) {
-            // Log activity
-            logActivity({
+        // Timer completed!
+        const persona = personas.find(p => p.id === personaId);
+        if (persona) {
+          // Log activity
+          logActivity({
               type: 'timer_completed',
               personaName: persona.name,
               duration: timer.duration * 60,
@@ -144,18 +216,16 @@ export default function Dashboard() {
             // Play timer complete sound
             playSound('timerComplete');
             
-            // Show notification
-            if ('Notification' in window && Notification.permission === 'granted') {
-              new Notification(`⏰ Timer Complete!`, {
-                body: `${persona.name}'s timer has finished!`,
-                icon: '/icon-192.png',
-              });
-            }
-            
-            // Browser alert as fallback
-            if ((window as any).notifyTimerComplete) {
-              (window as any).notifyTimerComplete(personaId, persona.name);
-            }
+          // Show notification
+          if ('Notification' in window && Notification.permission === 'granted') {
+            new Notification(`⏰ Timer Complete!`, {
+              body: `${persona.name}'s timer has finished!`,
+              icon: '/icon-192.png',
+            });
+          }
+
+          // Emit event for office animation
+          emitEvent('TIMER_COMPLETE', { personaId });
             
             timer.notified = true;
             hasChanges = true;
@@ -171,6 +241,7 @@ export default function Dashboard() {
 
       if (hasChanges) {
         setPersonaTimers(updatedTimers);
+        updateSettings({ personaTimers: timersToRecord(updatedTimers) }).catch(console.error);
       }
     }, 1000); // Check every second
 
@@ -248,9 +319,7 @@ export default function Dashboard() {
           if (showMenu) return;
           if (!inMeetingRoom && !showDaily) {
             playSound('click');
-            if ((window as any).startDailyMeeting) {
-              (window as any).startDailyMeeting();
-            }
+            emitEvent('DAILY_START', undefined);
             setInMeetingRoom(true);
           } else if (inMeetingRoom && !showDaily) {
             playSound('click');
@@ -353,9 +422,7 @@ export default function Dashboard() {
             if (showDaily) {
               setShowDaily(false);
               setInMeetingRoom(false);
-              if ((window as any).endDailyMeeting) {
-                (window as any).endDailyMeeting();
-              }
+              emitEvent('DAILY_END', undefined);
             }
           }
           break;
@@ -397,6 +464,7 @@ export default function Dashboard() {
         tags: [],
         pinnedToday: false,
       });
+      emitEvent('TASK_CREATED', { taskId: newTask.id, status });
       
       // Log activity
       const persona = personas.find(p => p.id === personaId);
@@ -421,15 +489,11 @@ export default function Dashboard() {
       // Visual feedback and postman delivery
       if (personaId) {
         // Queue postman delivery for assigned tasks
-        if ((window as any).queuePostmanDelivery) {
-          (window as any).queuePostmanDelivery(personaId, newTask.id);
-        }
+        emitEvent('TASK_DELIVER', { personaId, taskId: newTask.id });
         playSound('taskAssigned');
       } else {
         // Flash inbox for unassigned tasks
-        if ((window as any).flashInbox) {
-          (window as any).flashInbox();
-        }
+        emitEvent('INBOX_FLASH', undefined);
       }
     } catch (error) {
       console.error('Error adding task:', error);
@@ -467,6 +531,8 @@ export default function Dashboard() {
           personaId: persona.id,
           personaName: persona.name,
         });
+
+        emitEvent('TASK_TRIAGED', { taskId: task.id, personaId: persona.id });
         
         // Play sound
         playSound('taskAssigned');
@@ -478,9 +544,7 @@ export default function Dashboard() {
       // Data auto-updates via live query - no need to reload!
       
       // Queue delivery (for postman animation)
-      if ((window as any).queuePostmanDelivery) {
-        (window as any).queuePostmanDelivery(updates.personaId, taskId);
-      }
+      emitEvent('TASK_DELIVER', { personaId: updates.personaId, taskId });
     } catch (error) {
       console.error('Error triaging task:', error);
       playSound('error');
@@ -529,11 +593,9 @@ export default function Dashboard() {
       // Data auto-updates via live query
       
       // Queue all deliveries
-      if ((window as any).queuePostmanDelivery) {
-        taskIds.forEach(taskId => {
-          (window as any).queuePostmanDelivery(personaId, taskId);
-        });
-      }
+      taskIds.forEach(taskId => {
+        emitEvent('TASK_DELIVER', { personaId, taskId });
+      });
       
       const persona = personas.find(p => p.id === personaId);
       showToast(`${taskIds.length} task(s) assigned to ${persona?.name || 'persona'}`, 'success');
@@ -541,6 +603,30 @@ export default function Dashboard() {
       console.error('Error batch assigning:', error);
       playSound('error');
       showToast('Failed to batch assign tasks', 'error');
+    }
+  }
+
+  async function handleQuickAssignInbox(taskId: string, personaId: string) {
+    const task = allTasks.find(t => t.id === taskId);
+    const persona = personas.find(p => p.id === personaId);
+    if (!task || !persona) return;
+    await handleTriageSave(taskId, {
+      personaId,
+      tags: task.tags,
+      dueAt: task.dueAt,
+      pinnedToday: task.pinnedToday,
+      priority: task.priority,
+    });
+  }
+
+  async function handleInlineTagsUpdate(taskId: string, tags: string[]) {
+    try {
+      await updateTask(taskId, { tags });
+      showToast('Tags updated', 'success');
+    } catch (error) {
+      console.error('Error updating tags:', error);
+      playSound('error');
+      showToast('Failed to update tags', 'error');
     }
   }
 
@@ -575,6 +661,10 @@ export default function Dashboard() {
               taskTitle: task.title,
               personaName: persona?.name,
             });
+
+            if (task.personaId) {
+              emitEvent('TASK_STARTED', { taskId: task.id, personaId: task.personaId });
+            }
             
             // Play sound
             if (task.priority === 'high') {
@@ -590,7 +680,9 @@ export default function Dashboard() {
             
             // Enter focus mode if requested or if high priority
             if (enterFocusMode || task.priority === 'high') {
-              setFocusTask(task);
+              setFocusTaskId(task.id);
+              updateSettings({ focusTaskId: task.id }).catch(console.error);
+              emitEvent('FOCUS_STARTED', { taskId: task.id, personaId: task.personaId || '' });
             }
             
             setConfirmDialog(null);
@@ -612,6 +704,10 @@ export default function Dashboard() {
         taskTitle: task.title,
         personaName: persona?.name,
       });
+
+      if (task.personaId) {
+        emitEvent('TASK_STARTED', { taskId: task.id, personaId: task.personaId });
+      }
       
       // Play sound
       if (task.priority === 'high') {
@@ -627,7 +723,9 @@ export default function Dashboard() {
       
       // Enter focus mode if requested or if high priority
       if (enterFocusMode || task.priority === 'high') {
-        setFocusTask(task);
+        setFocusTaskId(task.id);
+        updateSettings({ focusTaskId: task.id }).catch(console.error);
+        emitEvent('FOCUS_STARTED', { taskId: task.id, personaId: task.personaId || '' });
       }
     } catch (error) {
       console.error('Error starting work:', error);
@@ -673,6 +771,9 @@ export default function Dashboard() {
           personaName: persona?.name,
           duration: timeSpent,
         });
+        if (task.personaId) {
+          emitEvent('TASK_DONE', { taskId: task.id, personaId: task.personaId });
+        }
       }
       
       // Play completion sound
@@ -689,9 +790,7 @@ export default function Dashboard() {
       // Data auto-updates via live query
       
       // Trigger celebration animation!
-      if ((window as any).celebrateTaskDone) {
-        (window as any).celebrateTaskDone();
-      }
+      emitEvent('TASK_DONE_CELEBRATE', undefined);
     } catch (error) {
       console.error('Error marking done:', error);
     }
@@ -708,10 +807,18 @@ export default function Dashboard() {
 
   async function handlePin(taskId: string) {
     try {
+      const pinnedCount = allTasks.filter(t => t.pinnedToday && t.status !== 'done').length;
+      if (pinnedCount >= 3) {
+        showToast('Top 3 already pinned. Unpin one to add another.', 'warning');
+        playSound('error');
+        return;
+      }
       await updateTask(taskId, { pinnedToday: true });
-      // Data auto-updates via live query
+      showToast('Pinned to Today', 'success');
     } catch (error) {
       console.error('Error pinning:', error);
+      playSound('error');
+      showToast('Failed to pin task', 'error');
     }
   }
 
@@ -746,25 +853,69 @@ export default function Dashboard() {
       const now = new Date().toISOString();
       console.log('🌅 Starting day:', now);
       
-      // Store in session state (not persisted)
-      setSessionDayStartedAt(now);
-      
-      // Reset dismissed recommendation for new day
+      // Persist and hydrate day state
+      setDayStartedAt(now);
+      setResumePrompt(null);
+      setLastBreakReminderTime(0);
       setDismissedRecommendation(null);
+      
+      if (!settings) {
+        if (!defaultPersonaId) {
+          throw new Error('No default persona available to store settings.');
+        }
+        await createSettings(defaultPersonaId);
+      }
+      await updateSettings({ dayStartedAt: now });
       
       // Play sound
       playSound('dayStarted');
       
       // Trigger walk-in animation
-      if ((window as any).startWorkday) {
-        (window as any).startWorkday();
-      }
+      emitEvent('WORKDAY_START', undefined);
       
       showToast('Day started! Let\'s make it productive! 🚀', 'success');
     } catch (error) {
       console.error('Error starting day:', error);
       playSound('error');
       showToast('Failed to start day', 'error');
+    }
+  }
+
+  async function handleResumeDay(startedAt: string, stale: boolean) {
+    try {
+      setDayStartedAt(startedAt);
+      setResumePrompt(null);
+      setLastBreakReminderTime(0);
+      setDismissedRecommendation(null);
+      
+      playSound('dayStarted');
+      showToast(
+        stale ? 'Resumed your last session from a previous day.' : 'Resumed your workday.',
+        'success'
+      );
+    } catch (error) {
+      console.error('Error resuming day:', error);
+      playSound('error');
+      showToast('Failed to resume day', 'error');
+    }
+  }
+
+  async function handleDiscardDay() {
+    try {
+      if (!settings && defaultPersonaId) {
+        await createSettings(defaultPersonaId);
+      }
+      await updateSettings({ dayStartedAt: null });
+      setDayStartedAt(null);
+      setResumePrompt(null);
+      setLastBreakReminderTime(0);
+      setDismissedRecommendation(null);
+      playSound('success');
+      showToast('Ended previous day. Ready to start fresh.', 'info');
+    } catch (error) {
+      console.error('Error ending previous day:', error);
+      playSound('error');
+      showToast('Failed to end previous day', 'error');
     }
   }
 
@@ -830,17 +981,22 @@ export default function Dashboard() {
     setShowEndDay(true);
     
     // Trigger meeting room animation
-    if ((window as any).startDailyMeeting) {
-      (window as any).startDailyMeeting();
-    }
+    emitEvent('DAILY_START', undefined);
   }
 
   async function handleConfirmEndDay() {
     try {
       console.log('🌇 Ending day');
       
-      // Reset session day state
-      setSessionDayStartedAt(null);
+      if (!settings && defaultPersonaId) {
+        await createSettings(defaultPersonaId);
+      }
+      // Clear persisted day state
+      await updateSettings({ dayStartedAt: null });
+      setDayStartedAt(null);
+      setResumePrompt(null);
+      setLastBreakReminderTime(0);
+      setDismissedRecommendation(null);
       
       setShowEndDay(false);
       setDayStats(null);
@@ -850,11 +1006,10 @@ export default function Dashboard() {
       
       // Clear all timers
       setPersonaTimers(new Map());
+      updateSettings({ personaTimers: null }).catch(console.error);
       
       // Exit meeting room
-      if ((window as any).endDailyMeeting) {
-        (window as any).endDailyMeeting();
-      }
+      emitEvent('DAILY_END', undefined);
       
       showToast('Great work today! Rest well. 😴', 'success');
     } catch (error) {
@@ -873,6 +1028,12 @@ export default function Dashboard() {
       notified: false,
     });
     setPersonaTimers(newTimers);
+    if (defaultPersonaId) {
+      if (!settings) {
+        createSettings(defaultPersonaId).catch(console.error);
+      }
+      updateSettings({ personaTimers: timersToRecord(newTimers) }).catch(console.error);
+    }
     
     // Log activity
     const persona = personas.find(p => p.id === personaId);
@@ -889,9 +1050,7 @@ export default function Dashboard() {
     showToast(`⏱️ Timer set for ${durationMinutes} min (${persona?.name})`, 'success');
     
     // Trigger animation in office
-    if ((window as any).startPersonaTimer) {
-      (window as any).startPersonaTimer(personaId);
-    }
+    emitEvent('TIMER_START', { personaId, duration: durationMinutes });
   }
 
   function handleOpenTimerModal(persona: Persona) {
@@ -1047,11 +1206,15 @@ export default function Dashboard() {
           persona={persona}
           onComplete={async () => {
             await handleMarkDone(focusTask.id);
-            setFocusTask(null);
+            setFocusTaskId(null);
+            updateSettings({ focusTaskId: null }).catch(console.error);
+            emitEvent('FOCUS_ENDED', { taskId: focusTask.id, personaId: focusTask.personaId || '', reason: 'completed' });
           }}
           onStop={async () => {
             await handleStop(focusTask.id);
-            setFocusTask(null);
+            setFocusTaskId(null);
+            updateSettings({ focusTaskId: null }).catch(console.error);
+            emitEvent('FOCUS_ENDED', { taskId: focusTask.id, personaId: focusTask.personaId || '', reason: 'stopped' });
           }}
         />
       );
@@ -1097,40 +1260,31 @@ export default function Dashboard() {
       <div className="flex-shrink-0 flex items-center justify-between p-2 border-b-2 border-[#6b5b4f] bg-[#2a1f1b]">
         <div className="flex items-center gap-2">
           {/* Start/End Day Button */}
-          {(() => {
-            console.log('🎨 Rendering day button:', {
-              dayStartedAt,
-              settingsDayStartedAt: settings?.dayStartedAt,
-              willShowStart: !dayStartedAt,
-              willShowEnd: !!dayStartedAt
-            });
-            
-            return !dayStartedAt ? (
-              <button
-                onClick={handleStartDay}
-                className="border-2 text-[#f5f0e6] px-3 py-1 font-mono font-bold text-sm transition-all"
-                style={{
-                  imageRendering: 'pixelated',
-                  backgroundColor: '#4a7c3f',
-                  borderColor: '#6faf5f',
-                }}
-              >
-                🌅 START
-              </button>
-            ) : (
-              <button
-                onClick={handleEndDay}
-                className="border-2 text-[#f5f0e6] px-3 py-1 font-mono font-bold text-sm transition-all"
-                style={{
-                  imageRendering: 'pixelated',
-                  backgroundColor: '#a94a2f',
-                  borderColor: '#d97a5f',
-                }}
-              >
-                🌇 END DAY
-              </button>
-            );
-          })()}
+          {!dayStartedAt ? (
+            <button
+              onClick={handleStartDay}
+              className="border-2 text-[#f5f0e6] px-3 py-1 font-mono font-bold text-sm transition-all"
+              style={{
+                imageRendering: 'pixelated',
+                backgroundColor: '#4a7c3f',
+                borderColor: '#6faf5f',
+              }}
+            >
+              🌅 START
+            </button>
+          ) : (
+            <button
+              onClick={handleEndDay}
+              className="border-2 text-[#f5f0e6] px-3 py-1 font-mono font-bold text-sm transition-all"
+              style={{
+                imageRendering: 'pixelated',
+                backgroundColor: '#a94a2f',
+                borderColor: '#d97a5f',
+              }}
+            >
+              🌇 END DAY
+            </button>
+          )}
 
           {/* Today View Toggle */}
           <button
@@ -1177,51 +1331,14 @@ export default function Dashboard() {
             </h3>
           </div>
           <div className="flex-1 overflow-y-auto p-3">
-            {inboxTasks.length === 0 ? (
-              <div className="text-[#6b5b4f] font-mono text-sm italic p-4 text-center">
-                No tasks in inbox. Click + to add one.
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {inboxTasks.map((task) => (
-                  <div
-                    key={task.id}
-                    draggable={true}
-                    onDragStart={(e) => {
-                      console.log('🚀 Drag started for task:', task.id, task.title);
-                      e.dataTransfer.effectAllowed = 'move';
-                      e.dataTransfer.setData('text/plain', task.id);
-                      console.log('📦 DataTransfer types after setData:', Array.from(e.dataTransfer.types));
-                      setDraggedTaskId(task.id);
-                    }}
-                    onDragEnd={(e) => {
-                      console.log('🏁 Drag ended');
-                      setDraggedTaskId(null);
-                    }}
-                    className="bg-[#2a1f1b] border-2 border-[#6b5b4f] rounded p-3 hover:border-[#d4a574] transition-colors cursor-move"
-                    onClick={(e) => handleQuickTriage(task, e)}
-                  >
-                    <div className="text-[#f5f0e6] font-mono font-bold text-sm mb-1">
-                      {task.title}
-                    </div>
-                    {task.note && (
-                      <div className="text-[#d4a574] font-mono text-xs truncate">
-                        {task.note}
-                      </div>
-                    )}
-                    {task.priority && task.priority !== 'medium' && (
-                      <div className="mt-1">
-                        <span className={`text-xs px-1.5 py-0.5 rounded font-mono font-bold ${
-                          task.priority === 'high' ? 'bg-red-600' : 'bg-blue-600'
-                        } text-white`}>
-                          {task.priority.toUpperCase()}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
+            <InboxPanel
+              tasks={inboxTasks}
+              personas={personas}
+              onQuickAssign={handleQuickAssignInbox}
+              onUpdateTags={handleInlineTagsUpdate}
+              onTriage={(task) => setTaskToTriage(task)}
+              onAddTask={() => setShowAddTask(true)}
+            />
           </div>
         </div>
 
@@ -1243,9 +1360,7 @@ export default function Dashboard() {
               onDropOnPersona={handleDropOnPersona}
               onDailyClick={() => {
                 if (!inMeetingRoom) {
-                  if ((window as any).startDailyMeeting) {
-                    (window as any).startDailyMeeting();
-                  }
+                  emitEvent('DAILY_START', undefined);
                   setInMeetingRoom(true);
                 } else {
                   setShowDaily(true);
@@ -1258,13 +1373,9 @@ export default function Dashboard() {
         {/* Today View - Optional Right Sidebar */}
         {showTodaySidebar && (
           <div 
-            className="w-96 flex-shrink-0 border-l-2 border-[#6b5b4f] bg-[#2a1f1b] flex flex-col h-full z-20 relative"
-            onDragEnter={(e) => {
-              console.log('📋 Today sidebar dragEnter');
-            }}
+            className="w-full md:w-96 flex-shrink-0 border-l-2 border-[#6b5b4f] bg-[#2a1f1b] flex flex-col h-full z-20 relative md:static fixed inset-y-0 right-0 shadow-2xl md:shadow-none"
             onDragOver={(e) => {
               e.preventDefault();
-              console.log('📋 Today sidebar dragOver');
             }}
           >
             <div className="flex-shrink-0 p-3 border-b-2 border-[#6b5b4f] flex items-center justify-between">
@@ -1290,6 +1401,7 @@ export default function Dashboard() {
                 onEdit={(task) => setTaskToEdit(task)}
                 onDelete={handleDelete}
                 onDropOnPersona={handleDropOnPersona}
+                activeTimers={personaTimers}
               />
             </div>
           </div>
@@ -1430,9 +1542,7 @@ export default function Dashboard() {
               <button
                 onClick={() => {
                   if (!inMeetingRoom) {
-                    if ((window as any).startDailyMeeting) {
-                      (window as any).startDailyMeeting();
-                    }
+                    emitEvent('DAILY_START', undefined);
                     setInMeetingRoom(true);
                     setShowMenu(false);
                   } else {
@@ -1579,10 +1689,7 @@ export default function Dashboard() {
           onClose={() => {
             setShowDaily(false);
             setInMeetingRoom(false);
-            // End meeting animation
-            if ((window as any).endDailyMeeting) {
-              (window as any).endDailyMeeting();
-            }
+            emitEvent('DAILY_END', undefined);
           }}
           onStartWorking={handleStartWorking}
           onPin={handlePin}
@@ -1612,6 +1719,18 @@ export default function Dashboard() {
             setTimerPersona(null);
           }}
           onSetTimer={handleSetTimer}
+        />
+      )}
+
+      {/* Resume previous day prompt */}
+      {resumePrompt && (
+        <ConfirmDialog
+          message={`Resume your last workday from ${new Date(resumePrompt.startedAt).toLocaleString()}${resumePrompt.stale ? ' (previous day)' : ''}?`}
+          onConfirm={() => handleResumeDay(resumePrompt.startedAt, resumePrompt.stale)}
+          onCancel={handleDiscardDay}
+          confirmText="Resume"
+          cancelText="End Day"
+          type="warning"
         />
       )}
 
@@ -1663,4 +1782,3 @@ export default function Dashboard() {
     </div>
   );
 }
-

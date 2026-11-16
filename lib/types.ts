@@ -46,7 +46,9 @@ export interface Persona {
 export interface Settings {
   id: string; // Always '1' (single settings record)
   defaultPersonaId: string; // UUID of default persona
-  dayStartedAt?: string; // ISO timestamp - when "Start Working" was clicked today
+  dayStartedAt?: string | null; // ISO timestamp - when "Start Working" was clicked today
+  focusTaskId?: string | null; // UUID of task currently in focus mode (resume across reloads)
+  personaTimers?: Record<string, { endTime: number; duration: number; notified?: boolean }> | null; // Persisted timer state by personaId
   createdAt: string; // ISO timestamp
   updatedAt: string; // ISO timestamp
 }
@@ -91,4 +93,3 @@ export interface AnimationEvent {
   toPersonaId?: string;
   timestamp: string; // ISO timestamp
 }
-

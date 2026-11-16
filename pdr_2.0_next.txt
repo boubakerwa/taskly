@@ -1,0 +1,246 @@
+PDR 2.0 — Taskly / Agent Office 2.0 (Visual + Flows)
+=====================================================
+
+0) Summary
+-----------
+Taskly 2.0 turns the current “retro office that mirrors task state” into a cohesive, polished “living office”
+experience with (1) a consistent pixel-art UI/scene system and (2) tighter, ritualized user flows (capture → triage
+→ plan → focus → review) that feel fast on desktop and first-class on mobile.
+
+This PDR focuses on:
+1) Visual & animation upgrades (characters, office, meeting room, UI, transitions, effects)
+2) Functional upgrades (user flows + product rituals)
+
+
+1) Vision
+----------
+Build a local-first, single-user “work OS” that feels like a tiny retro game:
+- Everything you do (capture, triage, start work, finish) is reflected as a physical action in the office.
+- The UI is calm, readable, and mobile-first, without losing the pixel charm.
+- The app nudges you into a repeatable daily ritual that makes you reliably “meeting-ready”.
+
+
+2) Product Principles
+----------------------
+P1. Local-first always: offline by default, no accounts required.
+P2. State truth is the DB; animations are a reflection, never a lie.
+P3. Ritual beats features: fewer flows, better practiced.
+P4. Mobile-first: every core action should be comfortable on phone.
+P5. Pixel design with modern UX: readable typography, consistent spacing, accessible contrast.
+P6. Deterministic animation: event-driven, consistent, debuggable.
+
+
+3) Target User & Context
+-------------------------
+- Single user (you), power-user tolerance, but 2.0 aims for “pleasant daily use”.
+- Devices: phone + laptop; quick capture on phone; deep planning on desktop.
+- Personas capped at 4 (intentional constraint).
+
+
+4) Success Metrics (What “Next Level” Means)
+---------------------------------------------
+Behavioral
+- You capture tasks instantly without switching contexts (sub-3 seconds).
+- Inbox doesn’t pile up: daily triage completion feels automatic.
+- You start the day with Top 3 chosen ≥80% of days.
+- Before a meeting, you can answer: “What’s active? What’s blocked? What’s next?” in <60s.
+
+UX / Quality
+- Visual clarity: user can interpret office state at a glance (who is working, who has backlog).
+- Mobile comfort: capture/triage done with one hand (thumb-friendly).
+- Performance: stable 60fps on desktop, smooth on mobile (30–60fps), no jank during animations.
+
+
+5) Explicit Non‑Goals (2.0)
+----------------------------
+- Multi-user collaboration, accounts, sync (unless strictly local peer-to-peer, later).
+- External integrations (calendar/email/Slack) in 2.0.
+- Deep project management (dependencies, Gantt, complex hierarchies).
+- AI features as core workflow (okay as optional helper later).
+
+
+6) Experience Blueprint (User Journey)
+---------------------------------------
+First Launch
+1) Setup 4 personas (name + vibe) + pick default persona
+2) “Office tour”: show 3 actions: Capture, Triage, Plan Top 3
+
+Daily Loop
+1) Capture (always to Inbox)
+2) Triage Inbox → assign persona + tag + due + “Pin to Top 3”
+3) Plan Today → ensure Top 3 pinned, pick one to start
+4) Focus session → work, pause, resume, complete
+5) Standup / Meeting Prep → quick “what’s active/blocked/next”
+6) End Day → summary + cleanup suggestions (triage leftovers, pick tomorrow candidates)
+
+Weekly Loop (lightweight)
+- Review: “what moved?”, “what was neglected?”, persona/time balance, clean tags
+
+
+7) Visual & Animation Track (2.0)
+----------------------------------
+
+7.1 Art Direction
+- Keep pixel style; raise cleanliness and consistency:
+  - consistent palette (warm neutrals + 1–2 accent colors)
+  - consistent stroke weight (2px outlines or none; choose one)
+  - consistent lighting logic (soft desk lights, subtle shadows)
+- “Calm game UI”: fewer visual textures competing with labels.
+
+7.2 Scene System (Office as Levels)
+Core scenes:
+- Main Office: 2×2 desks + inbox tray + done shelf + meeting rug
+- Meeting Room: standup/briefing; shows persona cards + pinned items
+- Focus Laptop: already started; polish into “retro laptop on desk” scene
+- Personal Office: close-up persona desk view (tasks + timer + notes)
+
+Transitions:
+- Camera pan/zoom instead of hard modal cut where possible (desktop)
+- Mobile uses slide-over panels with in-world framing (e.g., “clipboard UI”)
+
+7.3 Characters 2.0
+- Sprite sheets with 4–8 frame walk cycle, idle sway, sit/typing loop
+- Emotional variants: neutral, stressed, happy, panic (triggered by backlog/overdue)
+- Persona customization:
+  - outfit color per persona
+  - small accessories (cap, glasses) as unlocks or settings
+
+7.4 Props & Environment 2.0
+- Cleaner tile floor (punctuated dots) + subtle scuffs (low-opacity)
+- Desk pads and shadows that “ground” desks without muddy overlays
+- Inbox tray:
+  - visible stack height proportional to Inbox count
+  - flash/pulse on new capture
+- Done shelf:
+  - stack height proportional to Done today
+  - celebratory sparkle on completions
+- Meeting rug in center:
+  - “gathering” animation for standup
+
+7.5 Pixel UI Kit (Unified UI)
+- Build a small “pixel components” kit:
+  - panels, buttons, chips, badges, toast, tooltip, kbd hints
+  - 9-slice style scaling (avoid stretched borders)
+  - typography rules (headings vs body vs labels)
+- Visual hierarchy:
+  - one primary action per panel
+  - reduce border noise; increase spacing/line-height
+
+7.6 Animation Architecture (Deterministic)
+- Event bus is the spine (already started):
+  - emit semantic events from flows (TASK_CREATED, TRIAGED, STARTED, DONE, TIMER_START, TIMER_DONE, DAILY_START, DAILY_END)
+  - office listens and plays queued animations
+- Add an animation queue with priorities:
+  - “must show” (deliveries, start work, complete)
+  - “nice” (ambient, dust, cat)
+- State machines:
+  - persona: idle → walking → working → celebrating → idle
+  - postman: idle → inbox → delivery loop → exit
+
+7.7 Audio & Haptics (Optional but high impact)
+- Light sounds: paper, stamp, footsteps, typing, “ding” on done
+- Mobile vibration (very subtle) on task complete / timer complete
+- Accessible: all sounds optional, master toggle
+
+7.8 Performance Budget
+- Target: <200 display objects on screen average
+- Prefer sprite atlases over many Graphics draws (2.0 migration)
+- Avoid heavy filters; if used, keep to 1–2 subtle screen effects
+
+
+8) Functional Track (User Flows 2.0)
+-------------------------------------
+
+8.1 Navigation: “Two surfaces”
+- Surface A: Actions (capture/triage/plan/focus) via bottom bar (mobile) / keyboard (desktop)
+- Surface B: State (today/inbox/all) via panels (dock/slide-over)
+
+8.2 Capture 2.0
+- Always-available Quick Capture (mobile: bottom sheet; desktop: command palette)
+- Optional template picker (“morning routine”, “meeting prep”, “errands”)
+- Optional natural-language parsing (due date, tags) but never required
+
+8.3 Triage 2.0 (Fast)
+- Inline triage in Inbox list:
+  - persona chips (1–4) + pin toggle + tags input + due
+  - keyboard: 1–4 assign, P pin, T tag focus, D due focus, Enter save
+- Batch triage:
+  - select multiple → assign persona, add shared tags, pin candidates
+
+8.4 Plan Today 2.0 (Top 3 ritual)
+- Top 3 slots are explicit:
+  - empty slot prompts
+  - cannot pin >3 (or requires swap)
+- “Start next” CTA:
+  - from Top 3 or from persona queue
+- “What’s blocking?” quick marker (optional tag or status extension)
+
+8.5 Focus 2.0 (Laptop Mode)
+- Focus sessions tied to a task:
+  - pause/resume preserved across reload
+  - optional pomodoro cycles
+  - “distraction capture” mini input that adds to Inbox without leaving focus
+
+8.6 Meeting Prep / Standup 2.0
+- One-button “Meeting Mode”:
+  - shows: Top 3, working tasks, overdue, blockers
+  - quick notes per persona (“say this in meeting”)
+- Meeting room scene reflects this mode (gather + cards on table)
+
+8.7 Review 2.0
+- End Day:
+  - done summary, time spent by persona, idle vs active
+  - suggests: “triage remaining inbox”, “pick tomorrow’s 1st task”
+- Weekly review:
+  - highlights neglected personas/tags
+  - backlog clean-up suggestions (archive stale tasks)
+
+8.8 Data & Reliability
+- Export/Import stays core
+- Lightweight migrations/versioning
+- Backup reminder (local) after N days
+
+
+9) Roadmap (Suggested)
+-----------------------
+
+Phase 0 — Stabilize & Instrument (1 week)
+- Animation queue + event naming standard
+- Persist focus session state (resume after reload)
+- Clean layering model (floor/pads/desks/characters/ui)
+
+Phase 1 — Visual 2.0 Vertical Slice (1–2 weeks)
+- Sprite-sheet characters (walk + idle + typing)
+- Inbox tray + done shelf visuals upgraded
+- Meeting room looks cohesive
+- UI kit v1: panels/buttons/badges/typography
+
+Phase 2 — Ritual Flows 2.0 (1–2 weeks)
+- Top 3 slots + swap behavior
+- Inline triage keyboard-first + mobile-first
+- Meeting Mode (prep panel + meeting room scene)
+
+Phase 3 — Focus & Review 2.0 (1–2 weeks)
+- Focus laptop mode polished + distraction capture
+- End day & weekly review improvements with persisted stats
+
+Phase 4 — Polish & Performance (ongoing)
+- Asset pipeline (atlas), perf budget, reduce Graphics
+- Accessibility/contrast pass, haptics/sound tuning
+
+
+10) Acceptance Criteria (2.0 “Ship”)
+-------------------------------------
+- Office scene looks cohesive on desktop + mobile (no overlay artifacts).
+- Top 3 ritual is enforced and quick to complete.
+- Meeting mode provides clarity in <60s.
+- Focus mode feels like a “mini game” laptop with resume support.
+- No desync between DB state and visuals; event-driven animations are deterministic.
+
+
+11) Open Questions
+-------------------
+- Do we allow a “Blocked” status or keep it as tags only?
+- Should the meeting mode create a persisted “meeting note” log?
+- How much customization (cosmetic unlocks) do we want in 2.0?
+

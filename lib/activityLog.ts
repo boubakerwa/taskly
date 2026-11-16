@@ -57,3 +57,6 @@ export function clearActivityLog(): void {
   localStorage.removeItem(ACTIVITY_LOG_KEY);
 }
 
+
+
+

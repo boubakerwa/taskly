@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import React, { useState } from 'react';
 import type { Persona, Task } from '@/lib/types';
 
 interface BatchTriageModalProps {
@@ -44,8 +44,34 @@ export default function BatchTriageModal({
     }
   };
 
+  const handleKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'a') {
+      e.preventDefault();
+      selectAll();
+    }
+    if (e.key === 'c') {
+      e.preventDefault();
+      clearAll();
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleAssign();
+    }
+    if (e.key >= '1' && e.key <= String(Math.min(personas.length, 9))) {
+      const idx = parseInt(e.key) - 1;
+      const p = personas[idx];
+      if (p) {
+        setSelectedPersona(p.id);
+      }
+    }
+  };
+
   return (
-    <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
+    <div
+      className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4"
+      tabIndex={0}
+      onKeyDown={handleKey}
+    >
       <div className="bg-[#2d1b0e] border-4 border-[#6b5b4f] rounded-lg max-w-2xl w-full max-h-[90vh] overflow-y-auto retro-shadow">
         {/* Header */}
         <div className="bg-[#4a3d32] border-b-4 border-[#6b5b4f] p-4 sticky top-0 z-10">
@@ -144,6 +170,10 @@ export default function BatchTriageModal({
                 {personas.find((p) => p.id === selectedPersona)?.icon}{' '}
                 {personas.find((p) => p.id === selectedPersona)?.name}
               </button>
+
+              <div className="text-[#6b5b4f] font-mono text-xs mt-3">
+                Hotkeys: A select all, C clear, 1-4 choose persona, Enter assign.
+              </div>
             </>
           )}
         </div>
@@ -151,4 +181,6 @@ export default function BatchTriageModal({
     </div>
   );
 }
+
+
 

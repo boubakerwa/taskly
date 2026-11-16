@@ -16,6 +16,7 @@ interface TodayViewProps {
   onEdit: (task: Task) => void;
   onDelete: (taskId: string) => void;
   onDropOnPersona?: (taskId: string, personaId: string) => void;
+  activeTimers?: Map<string, { endTime: number; duration: number; notified: boolean }>;
 }
 
 export default function TodayView({
@@ -29,6 +30,7 @@ export default function TodayView({
   onEdit,
   onDelete,
   onDropOnPersona,
+  activeTimers,
 }: TodayViewProps) {
   const pinnedTasks = tasks.filter(t => t.pinnedToday && t.status !== 'done').slice(0, 3);
   const queuedByPersona = personas.map(persona => ({
@@ -37,9 +39,6 @@ export default function TodayView({
     workingTask: tasks.find(t => t.personaId === persona.id && t.status === 'working'),
   }));
 
-  // Debug: Log when component renders
-  console.log('📅 TodayView rendered with', personas.length, 'personas and', tasks.length, 'tasks');
-  
   return (
     <div className="h-full flex flex-col bg-[#2b2b2b]">
       {/* Header */}
@@ -94,27 +93,12 @@ export default function TodayView({
           <h3 className="text-[#d4a574] font-mono font-bold text-base mb-3">
             By Persona
           </h3>
-          {/* Test DropZone - always visible */}
-          <DropZone
-            onDrop={(taskId) => {
-              console.log('TEST DropZone received drop:', taskId);
-              if (personas.length > 0) {
-                onDropOnPersona?.(taskId, personas[0].id);
-              }
-            }}
-            label="TEST: Drop here to assign to first persona"
-            icon="🧪"
-            highlight={true}
-          >
-            <div className="p-4 bg-[#3a2f2b] border-2 border-[#d4a574] rounded mb-4">
-              <div className="text-[#d4a574] font-mono text-sm text-center">
-                🧪 TEST: Drag a task here to test drop functionality
-              </div>
-            </div>
-          </DropZone>
+          
           <div className="space-y-4">
             {queuedByPersona.map(({ persona, tasks: personaTasks, workingTask }) => {
               const queuedCount = personaTasks.filter(t => t.status === 'queued').length;
+              const timer = activeTimers?.get(persona.id);
+              const timerRemaining = timer ? Math.max(0, Math.floor((timer.endTime - Date.now()) / 1000)) : null;
               
               return (
                 <DropZone
@@ -129,17 +113,22 @@ export default function TodayView({
                     className="w-full"
                   >
                     <summary className="cursor-pointer bg-[#2a1f1b] border-2 border-[#6b5b4f] rounded p-3 hover:border-[#d4a574] transition-colors list-none">
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-3">
-                            <span className="text-xl">{persona.icon}</span>
-                            <span className="text-[#f5f0e6] font-mono font-bold">{persona.name}</span>
-                            <span className="text-[#d4a574] font-mono text-sm">
-                              ({personaTasks.length} task{personaTasks.length !== 1 ? 's' : ''})
-                            </span>
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-3">
+                              <span className="text-xl">{persona.icon}</span>
+                              <span className="text-[#f5f0e6] font-mono font-bold">{persona.name}</span>
+                              <span className="text-[#d4a574] font-mono text-sm">
+                                ({personaTasks.length} task{personaTasks.length !== 1 ? 's' : ''})
+                              </span>
+                              {timerRemaining !== null && (
+                                <span className="text-xs bg-[#4a7c3f] text-[#f5f0e6] px-2 py-0.5 rounded font-mono font-bold">
+                                  ⏱️ {Math.max(0, Math.floor(timerRemaining / 60))}m
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[#6b5b4f] font-mono text-sm">▼</span>
                           </div>
-                          <span className="text-[#6b5b4f] font-mono text-sm">▼</span>
-                        </div>
-                      </summary>
+                        </summary>
                       
                       <div className="mt-2 ml-4 space-y-2">
                         {personaTasks.length === 0 ? (
@@ -180,4 +169,3 @@ export default function TodayView({
     </div>
   );
 }
-
